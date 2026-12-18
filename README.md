@@ -12,30 +12,38 @@ Five binaries share a common `internal/` codebase:
 
 - **`api`** — HTTP server handling auth, organizations/API keys, presigned uploads, HLS playback playlists, and worker gateway endpoints
 - **`agent`** — Standalone worker (`behemux-agent`) that registers over HTTP, probes host CPU/arch/encoders, and runs FFmpeg using presigned URLs without holding DB or S3 credentials
-- **`dispatcher`** — Polls the Postgres `outbox` table (`SKIP LOCKED`) and publishes events to NATS JetStream
+- **`dispatcher`** — Polls the Postgres `outbox` table (`SKIP LOCKED`) and publishes events to a standalone NATS JetStream server (`behemux.events.>`)
 - **`transcoder`** — Monolithic NATS JetStream consumer + FFmpeg worker pool (direct DB/S3 mode)
 - **`migrate`** — Applies embedded SQL migrations (`migrations/0001`–`0009`)
 
-```text
-                       ┌──────────────────┐
-                       │     Client       │
-                       └────────┬─────────┘
-                                │
-                  ┌─────────────▼─────────────┐
-                  │      API Server (Gin)     │
-                  │  uploads, HLS, worker API │
-                  └──┬─────────────────────┬──┘
-                     │                     │
-            ┌────────▼────────┐     ┌──────▼──────┐
-            │   PostgreSQL    │     │  MinIO / S3 │◄── Client (presigned PUT)
-            │ assets, jobs,   │     │  (private)  │◄── Workers (presigned GET/PUT)
-            │ tasks, outbox   │     └─────────────┘
-            └────────┬────────┘
-                     │ SKIP LOCKED
-            ┌────────▼────────┐     ┌──────────────────┐
-            │   Dispatcher    │────►│  NATS JetStream  │
-            └─────────────────┘     └──────────────────┘
+```mermaid
+flowchart LR
+    Client["Client"]
+    API["cmd/api (Gin)<br/>uploads, HLS, worker gateway"]
+    PG[("PostgreSQL<br/>assets, jobs, tasks, outbox")]
+    S3[("MinIO / S3<br/>(private bucket)")]
+    Disp["cmd/dispatcher"]
+    NATS[["NATS JetStream<br/>(BEHEMUX_EVENTS)"]]
+    Trans["cmd/transcoder<br/>(FFmpeg, monolithic path)"]
+    Agent["behemux-agent (cmd/agent)<br/>FFmpeg, no DB/S3 creds"]
+
+    Client -- "REST / HLS playlists" --> API
+    Client -- "presigned PUT / GET" --> S3
+
+    API -- "SQL" --> PG
+    API -- "Stat / presign / read m3u8" --> S3
+
+    PG -- "outbox (SKIP LOCKED)" --> Disp
+    Disp -- "publish (MsgID dedup)" --> NATS
+    NATS -- "durable consumer" --> Trans
+    Trans -- "read / write media" --> S3
+    Trans -- "job status" --> PG
+
+    Agent -- "HTTP (bm_wrk_)<br/>register / claim / heartbeat" --> API
+    Agent -- "presigned GET / PUT" --> S3
 ```
+
+> *Note:* `POST /api/v1/uploads/:id/complete` currently drives the monolithic `outbox` → NATS JetStream → `cmd/transcoder` path (`transcode_jobs`). The `behemux-agent` HTTP gateway and `transcode_tasks` scheduler are implemented and unit-tested, with automatic upload → `PROBE` → rung fan-out wiring tracked next.
 
 ## What's interesting about it
 
@@ -44,6 +52,32 @@ Five binaries share a common `internal/` codebase:
 - **Input-scoped FFmpeg protocol whitelist.** `whitelist.go` restricts `-protocol_whitelist` to the exact transport of the presigned input URL (`https,tls,tcp` in prod, never plain `http`), blocking playlist SSRF toward cloud metadata endpoints.
 - **Lease-fenced job claiming.** Both `transcode_jobs` and rung-level `transcode_tasks` claim work via `FOR UPDATE SKIP LOCKED` with lease timeouts and `worker_id` fencing on heartbeats and completion.
 - **Resource-aware placement (`internal/scheduler`).** Workers advertise `arch` (`arm64`/`amd64`), free RAM/disk, and encoders; `ClaimTask` filters by RAM and org isolation while prioritizing lower-load tenants (`orgs.max_concurrent_tasks`) and matching architecture.
+- **Standalone NATS JetStream (not embedded).** `nats-server` runs as its own lightweight container/process so `cmd/api` stays stateless and restartable without touching broker state. Outbox events publish with `MsgID` deduplication (`jetstream.WithMsgID`).
+
+## Scope & scaling model
+
+Behemux targets small teams that want simple HLS video processing (MPEG-TS today; no DASH/CMAF yet) without operating heavy infra on day one:
+
+| Stage | Setup | What changes |
+|---|---|---|
+| **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s, no Redis, no PgBouncer required |
+| **2. Bring-your-own VMs** | Same control plane + `behemux-agent` on extra ARM64/AMD64 Linux VMs | Set `BEHEMUX_API_URL` + `BEHEMUX_API_KEY`; agents auto-register over HTTP and use presigned URLs only |
+| **3. Autoscaled pods** | Same `behemux-agent` image in `k3s` + KEDA `ScaledJob`, Azure Container Apps Jobs, or Fly Machines | KEDA reads Postgres `QUEUED` task counts (it does not replace Postgres or NATS) and scales worker pods `0 → N → 0` |
+
+**Not built for:** multi-region ingest, GPU/ASIC fleet scheduling, frame-level chunked encoding, live streaming, or DRM. Outputs are standard HLS in S3-compatible storage and events flow through standalone NATS JetStream, so teams can migrate out cleanly if they outgrow it.
+
+## Reliability model
+
+- **Upload → event delivery (`outbox`):** `MarkUploaded` flips `media_assets.status = 'UPLOADED'` and writes `media.uploaded` to `outbox` in one Postgres transaction. `cmd/dispatcher` publishes it to NATS JetStream with `MsgID` deduplication, so broker outages or API crashes after commit don't drop uploads.
+- **Bad/abandoned uploads:** Uploads failing before `/complete` stay `PENDING_UPLOAD` and never trigger workers. `Stat` rejects missing or `> 500 MB` objects before writing `outbox`. Corrupt/spoofed files are rejected during the cheap `PROBE` step before heavy encodes fan out.
+- **Mid-transcode failure takeover (leases):** `outbox` does not restart in-flight encodes. Instead, `transcode_tasks` / `transcode_jobs` use `FOR UPDATE SKIP LOCKED` with `lease_expires_at` timeouts; expired `RUNNING` tasks are reclaimed by another worker (prioritized ahead of new `QUEUED` work), and stale workers are fenced out with `409 TASK_STOLEN`.
+
+## Roadmap
+
+- [ ] **Milestone 1 — Data integrity & cleanup:** migration `0010` (`idx_tasks_org_running`, `max_attempts`), persist `media_assets.org_id` on upload, enforce owner/org check in `PlaybackHandler.loadReadyAsset`, enforce `ingest`/`playback` API-key scopes on media routes, guard `MarkUploaded` on `status = 'PENDING_UPLOAD'` and move `Stat` outside the row-lock transaction, remove unused `redis` / empty `internal/platform/redisx`, move `pgbouncer` behind a Compose `scale` profile.
+- [ ] **Milestone 2 — End-to-end `behemux-agent` pipeline:** wire `POST /api/v1/uploads/:id/complete` → `PROBE` → `FanOutRungs` → control-plane `master.m3u8` assembly, add `GET /api/v1/videos/:id` status/progress endpoint, retire duplicate `cmd/transcoder` path.
+- [ ] **Milestone 3 — Pod readiness, CI & integration tests:** `SIGTERM` drain, live `active_tasks`/`free_ram_mb` heartbeats, `--idle-exit` mode, stale-worker reaper, multi-arch `Dockerfile` (`linux/amd64`, `linux/arm64` + FFmpeg), pin `golangci-lint` version + `arm64` cross-build + Dockerized integration tests in CI (Postgres + NATS JetStream + MinIO).
+- [ ] **Milestone 4 — VM benchmarks:** deploy across ARM64/AMD64 Azure VMs and record measured encode times, failover reclaim latency, and RAM footprint.
 
 ## Running locally
 

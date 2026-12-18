@@ -12,6 +12,12 @@ Routes under `/api/v1` accept:
 Worker gateway routes (`/workers/:id/*`, `/tasks/:id/*`) require a **Worker Token**:
 - `Authorization: Bearer bm_wrk_<secret>`
 
+### API key generation, storage & verification
+- **Generation (`internal/tenancy/model.go`):** `24` random bytes (`192` bits) from `crypto/rand`, hex-encoded (`48` chars) and prefixed with `bm_live_` (org API keys) or `bm_wrk_` (worker tokens). A short `key_prefix` is kept for display/logs.
+- **Storage (`api_keys`):** Plaintext is returned once at creation. Postgres stores only the `SHA-256` hex digest in `key_hash` (`UNIQUE`), plus `scopes`, `org_id`, `revoked_at`, and `last_used_at`. Fast SHA-256 is appropriate because keys are high-entropy random tokens (unlike human passwords) and allows a single indexed lookup.
+- **Verification:** Middleware hashes the bearer token with `SHA-256` and matches `WHERE key_hash = $1 AND revoked_at IS NULL`, updating `last_used_at` and attaching `org_id` + `scopes`.
+- **Known follow-ups:** `worker` scope is enforced on `/workers/register`, while `ingest`/`playback` scope checks on `/uploads` and `/videos`, optional `expires_at` TTLs, and throttling `last_used_at` updates under high QPS are tracked on the roadmap.
+
 Error responses use a uniform JSON envelope:
 ```json
 {
@@ -80,6 +86,38 @@ Revokes an API key.
 
 ## Media Ingest & HLS Playback
 
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as cmd/api
+    participant S3 as MinIO / S3
+    participant DB as PostgreSQL
+    participant D as cmd/dispatcher
+    participant N as NATS JetStream
+    participant T as cmd/transcoder
+
+    C->>A: POST /api/v1/uploads
+    A->>DB: Insert asset (PENDING_UPLOAD)
+    A-->>C: 201 { asset_id, upload_url }
+    C->>S3: PUT source video (presigned URL)
+    C->>A: POST /api/v1/uploads/:id/complete
+    A->>S3: Stat object (<= 500 MB)
+    A->>DB: Mark UPLOADED + insert outbox & job
+    A-->>C: 200 { status: "queued" }
+
+    D->>DB: Poll outbox (SKIP LOCKED)
+    D->>N: Publish behemux.events.media.uploaded (MsgID)
+    N->>T: Deliver to durable consumer
+    T->>S3: Download source, upload HLS rungs + master.m3u8
+    T->>DB: Mark asset READY
+
+    C->>A: GET /api/v1/videos/:id/master.m3u8
+    A-->>C: master.m3u8 (no-store)
+    C->>A: GET /api/v1/videos/:id/variants/:rung/index.m3u8
+    A-->>C: Rewritten playlist (10m presigned GET segment URLs)
+    C->>S3: GET .ts segments
+```
+
 ### `POST /api/v1/uploads` *(Auth required)*
 Creates a `PENDING_UPLOAD` asset and returns a 15-minute presigned S3 PUT URL.
 - Allowed `content_type`: `video/mp4`, `video/quicktime`, `video/webm`, `video/x-matroska`
@@ -103,10 +141,10 @@ Response (`201`):
 ```
 
 ### `POST /api/v1/uploads/:id/complete` *(Asset owner)*
-Verifies the object exists in S3 (`<= 500 MB`), marks the asset `UPLOADED`, writes a `media.uploaded` outbox event, and enqueues a transcode job.
+Verifies the object exists in S3 (`<= 500 MB`), marks the asset `UPLOADED`, writes a `media.uploaded` outbox event (forwarded to NATS JetStream `behemux.events.media.uploaded` by `cmd/dispatcher`), and enqueues a transcode job.
 
 ### `GET /api/v1/videos/:id/master.m3u8` *(Auth required)*
-Returns the rewritten HLS master playlist (`Cache-Control: no-store`) pointing variants to `variants/<rung>/index.m3u8`.
+Returns the rewritten HLS master playlist (`Cache-Control: no-store`) pointing variants to `variants/<rung>/index.m3u8`. *(Note: currently checks authentication only; org/owner authorization is tracked in the next milestone.)*
 
 ### `GET /api/v1/videos/:id/variants/:rung/index.m3u8` *(Auth required)*
 Returns the variant playlist (`Cache-Control: no-store`) with `.ts` segment lines rewritten to 10-minute presigned GET URLs.
@@ -114,6 +152,38 @@ Returns the variant playlist (`Cache-Control: no-store`) with `.ts` segment line
 ---
 
 ## Worker Gateway
+
+```mermaid
+sequenceDiagram
+    participant W as behemux-agent (cmd/agent)
+    participant A as cmd/api
+    participant S3 as MinIO / S3
+
+    W->>A: POST /api/v1/workers/register (JWT or worker API key)
+    A-->>W: worker_id + bm_wrk_ token
+
+    loop Poll for work
+        W->>A: POST /api/v1/workers/:id/claim (bm_wrk_)
+        A-->>W: task + presigned input_url + lease_ttl
+        W->>S3: GET source (presigned input_url)
+        Note over W: Run ffprobe / FFmpeg locally
+
+        par During encode
+            W->>A: POST /api/v1/tasks/:id/heartbeat
+            alt Lease valid
+                A-->>W: 200 OK (lease extended)
+            else Lease reclaimed
+                A-->>W: 409 TASK_STOLEN (abort encode)
+            end
+        end
+
+        W->>A: POST /api/v1/tasks/:id/presign-upload
+        A-->>W: 15m presigned PUT URLs
+        W->>S3: PUT outputs (segments, index.m3u8, poster.webp)
+        W->>A: POST /api/v1/tasks/:id/complete (or /fail)
+        A-->>W: { ready_to_assemble }
+    end
+```
 
 ### `POST /api/v1/workers/register` *(User JWT or `worker`-scoped API key)*
 Registers a BYO worker node and returns its one-time `bm_wrk_` bearer token.
