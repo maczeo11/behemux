@@ -16,7 +16,7 @@ Worker gateway routes (`/workers/:id/*`, `/tasks/:id/*`) require a **Worker Toke
 - **Generation (`internal/tenancy/model.go`):** `24` random bytes (`192` bits) from `crypto/rand`, hex-encoded (`48` chars) and prefixed with `bm_live_` (org API keys) or `bm_wrk_` (worker tokens). A short `key_prefix` is kept for display/logs.
 - **Storage (`api_keys`):** Plaintext is returned once at creation. Postgres stores only the `SHA-256` hex digest in `key_hash` (`UNIQUE`), plus `scopes`, `org_id`, `revoked_at`, and `last_used_at`. Fast SHA-256 is appropriate because keys are high-entropy random tokens (unlike human passwords) and allows a single indexed lookup.
 - **Verification:** Middleware hashes the bearer token with `SHA-256` and matches `WHERE key_hash = $1 AND revoked_at IS NULL`, updating `last_used_at` and attaching `org_id` + `scopes`.
-- **Known follow-ups:** `worker` scope is enforced on `/workers/register`, while `ingest`/`playback` scope checks on `/uploads` and `/videos`, optional `expires_at` TTLs, and throttling `last_used_at` updates under high QPS are tracked on the roadmap.
+- **Known follow-ups:** `worker` scope is enforced on `/workers/register`; `ingest`/`playback` checks on `/uploads` and `/videos`, `admin` scope (or JWT-only) enforcement on `/orgs` and `/orgs/:orgID/keys*` (currently `caller = *k.CreatedBy` lets any `OWNER`/`ADMIN`-created key pass `requireAdmin`), optional `expires_at` TTLs, and throttling `last_used_at` updates under high QPS are tracked in Milestone 1.
 
 Error responses use a uniform JSON envelope:
 ```json

@@ -60,7 +60,7 @@ Behemux targets small teams that want simple HLS video processing (MPEG-TS today
 
 | Stage | Setup | What changes |
 |---|---|---|
-| **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s, no Redis, no PgBouncer required |
+| **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s or PgBouncer required; Redis optional (falls back to in-memory rate limiting) |
 | **2. Bring-your-own VMs** | Same control plane + `behemux-agent` on extra ARM64/AMD64 Linux VMs | Set `BEHEMUX_API_URL` + `BEHEMUX_API_KEY`; agents auto-register over HTTP and use presigned URLs only |
 | **3. Autoscaled pods** | Same `behemux-agent` image in `k3s` + KEDA `ScaledJob`, Azure Container Apps Jobs, or Fly Machines | KEDA reads Postgres `QUEUED` task counts (it does not replace Postgres or NATS) and scales worker pods `0 → N → 0` |
 
@@ -74,7 +74,7 @@ Behemux targets small teams that want simple HLS video processing (MPEG-TS today
 
 ## Roadmap
 
-- [ ] **Milestone 1 — Data integrity & cleanup:** migration `0010` (`idx_tasks_org_running`, `max_attempts`), persist `media_assets.org_id` on upload, enforce owner/org check in `PlaybackHandler.loadReadyAsset`, enforce `ingest`/`playback` API-key scopes on media routes, guard `MarkUploaded` on `status = 'PENDING_UPLOAD'` and move `Stat` outside the row-lock transaction, remove unused `redis` / empty `internal/platform/redisx`, move `pgbouncer` behind a Compose `scale` profile.
+- [ ] **Milestone 1 — Data integrity & security:** migration `0010` (`idx_tasks_org_running`, `max_attempts`), persist `media_assets.org_id` on upload, enforce owner/org check in `PlaybackHandler.loadReadyAsset`, enforce `ingest`/`playback`/`admin` API-key scopes (and block non-admin/API keys from `/orgs` and `/orgs/:orgID/keys*` — currently `caller = *k.CreatedBy` lets any `OWNER`/`ADMIN`-created key pass `requireAdmin`), guard `MarkUploaded` on `status = 'PENDING_UPLOAD'` and move `Stat` outside the row-lock transaction, implement a `Limiter` interface in `internal/platform/redisx` (Redis atomic Lua primary + in-memory fallback; tight IP limits on `/auth/*` & `/workers/register`, org limits on `/uploads` & playlists, generous `worker_id` limit on worker gateway routes), move `pgbouncer` behind a Compose `scale` profile.
 - [ ] **Milestone 2 — End-to-end `behemux-agent` pipeline:** wire `POST /api/v1/uploads/:id/complete` → `PROBE` → `FanOutRungs` → control-plane `master.m3u8` assembly, add `GET /api/v1/videos/:id` status/progress endpoint, retire duplicate `cmd/transcoder` path.
 - [ ] **Milestone 3 — Pod readiness, CI & integration tests:** `SIGTERM` drain, live `active_tasks`/`free_ram_mb` heartbeats, `--idle-exit` mode, stale-worker reaper, multi-arch `Dockerfile` (`linux/amd64`, `linux/arm64` + FFmpeg), pin `golangci-lint` version + `arm64` cross-build + Dockerized integration tests in CI (Postgres + NATS JetStream + MinIO).
 - [ ] **Milestone 4 — VM benchmarks:** deploy across ARM64/AMD64 Azure VMs and record measured encode times, failover reclaim latency, and RAM footprint.
