@@ -8,23 +8,21 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
-// Consumer turns Kafka events into transcode jobs.
+// Consumer turns NATS JetStream media.uploaded events into transcode jobs.
 type Consumer struct {
-	client  *kgo.Client
+	cons    jetstream.Consumer
 	jobRepo *JobRepo
-	topic   string
 	log     *slog.Logger
 }
 
-// NewConsumer builds a consumer.
-func NewConsumer(client *kgo.Client, jobRepo *JobRepo, topic string, log *slog.Logger) *Consumer {
-	return &Consumer{client: client, jobRepo: jobRepo, topic: topic, log: log}
+// NewConsumer builds a JetStream event consumer.
+func NewConsumer(cons jetstream.Consumer, jobRepo *JobRepo, log *slog.Logger) *Consumer {
+	return &Consumer{cons: cons, jobRepo: jobRepo, log: log}
 }
 
-// event is what the dispatcher writes to kafka.
 type event struct {
 	EventID   string          `json:"event_id"`
 	EventType string          `json:"event_type"`
@@ -33,34 +31,41 @@ type event struct {
 
 // Run consumes until ctx is cancelled.
 func (c *Consumer) Run(ctx context.Context) error {
-	c.log.Info("consumer started", "topic", c.topic)
+	c.log.Info("jetstream consumer started")
+	iter, err := c.cons.Messages()
+	if err != nil {
+		return err
+	}
+	go func() {
+		<-ctx.Done()
+		iter.Stop()
+	}()
+
 	for {
-		fetches := c.client.PollFetches(ctx)
-		if err := fetches.Err(); err != nil {
-			if errors.Is(err, context.Canceled) {
+		msg, err := iter.Next()
+		if err != nil {
+			if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
 				return nil
 			}
-			c.log.Error("poll failed", "error", err)
+			c.log.Error("jetstream next failed", "error", err)
 			continue
 		}
-		fetches.EachRecord(func(rec *kgo.Record) {
-			var evt event
-			if err := json.Unmarshal(rec.Value, &evt); err != nil {
-				c.log.Warn("bad event on topic", "error", err)
-				return
-			}
-			if evt.EventType == "media.uploaded" {
-				c.handleUploaded(ctx, rec, evt)
-			}
-			if err := c.client.CommitRecords(ctx, rec); err != nil {
-				c.log.Warn("commit failed", "error", err)
-			}
-		})
+		var evt event
+		if err := json.Unmarshal(msg.Data(), &evt); err != nil {
+			c.log.Warn("bad event payload", "error", err)
+			_ = msg.Term()
+			continue
+		}
+		if evt.EventType == "media.uploaded" {
+			c.handleUploaded(ctx, evt)
+		}
+		if err := msg.Ack(); err != nil {
+			c.log.Warn("ack failed", "error", err)
+		}
 	}
 }
 
-// handleUploaded enqueues a transcode job.
-func (c *Consumer) handleUploaded(ctx context.Context, rec *kgo.Record, evt event) {
+func (c *Consumer) handleUploaded(ctx context.Context, evt event) {
 	var p struct {
 		AssetID string `json:"asset_id"`
 	}
@@ -73,9 +78,9 @@ func (c *Consumer) handleUploaded(ctx context.Context, rec *kgo.Record, evt even
 		c.log.Warn("media.uploaded bad asset_id", "event_id", evt.EventID, "asset_id", p.AssetID)
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if _, err := c.jobRepo.Enqueue(ctx, assetID, 1); err != nil {
+	if _, err := c.jobRepo.Enqueue(qCtx, assetID, 1); err != nil {
 		c.log.Error("enqueue failed", "asset_id", assetID, "error", err)
 		return
 	}

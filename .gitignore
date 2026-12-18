@@ -53,3 +53,10 @@ coverage.*
 
 # AI agent config
 .claude/
+.gemini/
+.cursor/
+.cursorrules
+.codex/
+.windsurf/
+CLAUDE.md
+.github/copilot-instructions.md

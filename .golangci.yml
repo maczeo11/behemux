@@ -27,6 +27,10 @@ linters:
               desc: "platform must not import domain packages"
             - pkg: "github.com/maczeo11/behemux/internal/outbox"
               desc: "platform must not import domain packages"
+            - pkg: "github.com/maczeo11/behemux/internal/tenancy"
+              desc: "platform must not import domain packages"
+            - pkg: "github.com/maczeo11/behemux/internal/scheduler"
+              desc: "platform must not import domain packages"
 
   exclusions:
     rules:

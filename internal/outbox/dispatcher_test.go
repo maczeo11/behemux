@@ -7,8 +7,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 type fakeStore struct {
@@ -41,16 +39,22 @@ func (f *fakeStore) MarkPublished(_ context.Context, id int64) error {
 	return nil
 }
 
-type fakeProducer struct {
-	mu      sync.Mutex
-	records []*kgo.Record
+type publishedMsg struct {
+	subject string
+	eventID string
+	payload []byte
 }
 
-func (f *fakeProducer) ProduceSync(_ context.Context, recs ...*kgo.Record) kgo.ProduceResults {
+type fakePublisher struct {
+	mu   sync.Mutex
+	msgs []publishedMsg
+}
+
+func (f *fakePublisher) Publish(_ context.Context, subject, eventID string, payload []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.records = append(f.records, recs...)
-	return kgo.ProduceResults{}
+	f.msgs = append(f.msgs, publishedMsg{subject: subject, eventID: eventID, payload: payload})
+	return nil
 }
 
 func TestDispatcher_PublishThenMark(t *testing.T) {
@@ -61,41 +65,37 @@ func TestDispatcher_PublishThenMark(t *testing.T) {
 		},
 		done: map[int64]bool{},
 	}
-	prod := &fakeProducer{}
+	pub := &fakePublisher{}
 
-	d := New(store, prod, "behemux.events", 10, time.Second, slog.Default())
+	d := New(store, pub, "behemux.events", 10, time.Second, slog.Default())
 	if err := d.tick(context.Background()); err != nil {
 		t.Fatalf("tick: %v", err)
 	}
 
-	if len(prod.records) != 2 {
-		t.Fatalf("produced %d records, want 2", len(prod.records))
+	if len(pub.msgs) != 2 {
+		t.Fatalf("published %d messages, want 2", len(pub.msgs))
 	}
-	var got []string
-	for _, rec := range prod.records {
-		got = append(got, string(rec.Key))
-	}
-	if got[0] != "ma_1" || got[1] != "ma_2" {
-		t.Errorf("produced keys = %v", got)
+	if pub.msgs[0].subject != "behemux.events.media.uploaded" || pub.msgs[1].subject != "behemux.events.media.transcode.completed" {
+		t.Errorf("unexpected subjects: %+v", pub.msgs)
 	}
 	if len(store.marks) != 2 {
 		t.Fatalf("marked %d rows, want 2", len(store.marks))
 	}
 }
 
-// second tick shouldnt republish already-done rows
+// second tick shouldn't republish already-done rows
 func TestDispatcher_DoesNotRepublish(t *testing.T) {
 	store := &fakeStore{
 		rows: []Row{{ID: 1, EventID: "evt_1", EventType: "media.uploaded", AggregateID: "ma_1", Payload: json.RawMessage(`{}`)}},
 		done: map[int64]bool{},
 	}
-	prod := &fakeProducer{}
+	pub := &fakePublisher{}
 
-	d := New(store, prod, "behemux.events", 10, time.Second, slog.Default())
+	d := New(store, pub, "behemux.events", 10, time.Second, slog.Default())
 	_ = d.tick(context.Background())
 	_ = d.tick(context.Background())
 
-	if len(prod.records) != 1 {
-		t.Errorf("produced %d records over two ticks, want 1", len(prod.records))
+	if len(pub.msgs) != 1 {
+		t.Errorf("published %d messages over two ticks, want 1", len(pub.msgs))
 	}
 }

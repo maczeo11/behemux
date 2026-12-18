@@ -1,4 +1,4 @@
-.PHONY: help up down nuke logs migrate migrate-down run-api run-dispatcher run-transcoder test test-race test-int lint sample
+.PHONY: help up down nuke logs migrate migrate-down run-api run-agent run-dispatcher run-transcoder test test-race test-int lint sample
 
 COMPOSE := docker compose -f deploy/docker-compose.yml
 
@@ -26,10 +26,13 @@ migrate-down:   ## roll back the most recent migration
 run-api:        ## run the HTTP API
 	go run ./cmd/api
 
-run-dispatcher: ## run the outbox -> Kafka dispatcher
+run-agent:      ## run the decoupled BYO worker agent
+	go run ./cmd/agent
+
+run-dispatcher: ## run the outbox -> NATS JetStream dispatcher
 	go run ./cmd/dispatcher
 
-run-transcoder: ## run the Kafka -> FFmpeg worker pool
+run-transcoder: ## run the NATS JetStream -> FFmpeg worker pool
 	go run ./cmd/transcoder
 
 test:           ## unit tests, no docker (no race detector - see test-race)

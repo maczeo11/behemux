@@ -21,6 +21,8 @@ import (
 	"github.com/maczeo11/behemux/internal/platform/logger"
 	"github.com/maczeo11/behemux/internal/platform/objectstore"
 	"github.com/maczeo11/behemux/internal/platform/postgres"
+	"github.com/maczeo11/behemux/internal/scheduler"
+	"github.com/maczeo11/behemux/internal/tenancy"
 )
 
 var version = "dev" // overridden with -ldflags "-X main.version=..."
@@ -102,11 +104,13 @@ func main() {
 	}
 
 	uploadStore := media.NewUploadStore(pg, objStore)
+	tenancyStore := tenancy.NewStore(pg)
+	schedRepo := scheduler.NewRepo(pg)
 
 	if cfg.Auth.AllowDevIdentityHeader {
 		log.Warn("X-User-ID identity header accepted: development only")
 	}
-	authMW := JWTAuthMiddleware(cfg.JWT.AccessSecret, cfg.Auth.AllowDevIdentityHeader)
+	authMW := AuthMiddleware(cfg.JWT.AccessSecret, cfg.Auth.AllowDevIdentityHeader, tenancyStore)
 	requireAuth := RequireAuth()
 
 	api := r.Group("/api/v1")
@@ -120,6 +124,12 @@ func main() {
 			api.POST("/auth/demo", HandleDemoAuth(pgDemoUsers{pool: pg}, cfg.JWT.AccessSecret))
 		}
 
+		tenancyH := tenancy.NewHandler(tenancyStore)
+		api.POST("/orgs", requireAuth, tenancyH.CreateOrg)
+		api.POST("/orgs/:orgID/keys", requireAuth, tenancyH.CreateAPIKey)
+		api.GET("/orgs/:orgID/keys", requireAuth, tenancyH.ListAPIKeys)
+		api.DELETE("/orgs/:orgID/keys/:keyID", requireAuth, tenancyH.RevokeAPIKey)
+
 		mediaH := media.NewHandler(uploadStore, media.NewJobRepo(pg))
 		api.POST("/uploads", requireAuth, mediaH.Presign)
 		api.POST("/uploads/:id/complete", requireAuth, mediaH.Complete)
@@ -129,6 +139,21 @@ func main() {
 		playbackH := media.NewPlaybackHandler(uploadStore)
 		api.GET("/videos/:id/master.m3u8", requireAuth, playbackH.Master)
 		api.GET("/videos/:id/variants/:rung/index.m3u8", requireAuth, playbackH.Variant)
+
+		schedH := scheduler.NewHandler(schedRepo, objStore)
+		api.POST("/workers/register", requireAuth, schedH.Register)
+	}
+
+	workerAPI := r.Group("/api/v1")
+	workerAPI.Use(scheduler.WorkerAuthMiddleware(schedRepo))
+	{
+		schedH := scheduler.NewHandler(schedRepo, objStore)
+		workerAPI.POST("/workers/:id/heartbeat", schedH.Heartbeat)
+		workerAPI.POST("/workers/:id/claim", schedH.Claim)
+		workerAPI.POST("/tasks/:id/presign-upload", schedH.PresignUpload)
+		workerAPI.POST("/tasks/:id/heartbeat", schedH.HeartbeatTask)
+		workerAPI.POST("/tasks/:id/complete", schedH.CompleteTask)
+		workerAPI.POST("/tasks/:id/fail", schedH.FailTask)
 	}
 
 	srv := &http.Server{

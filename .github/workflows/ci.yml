@@ -49,6 +49,7 @@ jobs:
         run: |
           mkdir -p bin
           go build -o bin/api        ./cmd/api
+          go build -o bin/agent      ./cmd/agent
           go build -o bin/dispatcher ./cmd/dispatcher
           go build -o bin/transcoder ./cmd/transcoder
           go build -o bin/migrate    ./cmd/migrate

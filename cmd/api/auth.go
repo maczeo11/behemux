@@ -19,6 +19,7 @@ import (
 	"github.com/maczeo11/behemux/internal/platform/errs"
 	"github.com/maczeo11/behemux/internal/platform/httpx"
 	"github.com/maczeo11/behemux/internal/platform/postgres"
+	"github.com/maczeo11/behemux/internal/tenancy"
 )
 
 // sessionTTL is how long a token issued by the /auth endpoints stays valid.
@@ -128,6 +129,39 @@ func ParseAndValidateJWT(tokenStr, secret string) (*JWTClaims, error) {
 	}
 
 	return &claims, nil
+}
+
+// APIKeyResolver resolves a scoped bm_live_ API key to its metadata.
+type APIKeyResolver interface {
+	LookupAPIKey(ctx context.Context, plaintext string) (*tenancy.APIKey, error)
+}
+
+// AuthMiddleware authenticates requests via JWT (Bearer or bm_at cookie),
+// scoped bm_live_ API keys, or X-User-ID in development.
+func AuthMiddleware(secret string, allowDevIdentityHeader bool, keys APIKeyResolver) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		authHeader := c.GetHeader("Authorization")
+		if strings.HasPrefix(authHeader, "Bearer bm_live_") && keys != nil {
+			tok := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+			k, err := keys.LookupAPIKey(c.Request.Context(), tok)
+			if err != nil {
+				c.Set("auth_error", err)
+			} else if k == nil {
+				c.Set("auth_error", errors.New("invalid or revoked api key"))
+			} else {
+				caller := k.OrgID
+				if k.CreatedBy != nil {
+					caller = *k.CreatedBy
+				}
+				httpx.SetCallerID(c, caller)
+				httpx.SetOrgID(c, k.OrgID)
+				httpx.SetScopes(c, k.Scopes)
+			}
+			c.Next()
+			return
+		}
+		JWTAuthMiddleware(secret, allowDevIdentityHeader)(c)
+	}
 }
 
 // JWTAuthMiddleware parses JWT from Bearer header or bm_at cookie.

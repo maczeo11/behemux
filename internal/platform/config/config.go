@@ -22,7 +22,7 @@ type Config struct {
 	Auth      Auth
 	Postgres  Postgres
 	Redis     Redis
-	Kafka     Kafka
+	NATS      NATS
 	S3        S3
 	JWT       JWT
 	Transcode Transcode
@@ -55,9 +55,9 @@ type Redis struct {
 	DB   int    `env:"REDIS_DB"   envDefault:"0"`
 }
 
-type Kafka struct {
-	Brokers []string `env:"KAFKA_BROKERS" envSeparator:"," envDefault:"localhost:9092"`
-	Topic   string   `env:"KAFKA_TOPIC"   envDefault:"behemux.events"`
+type NATS struct {
+	URL    string `env:"NATS_URL"    envDefault:"nats://localhost:4222"`
+	Stream string `env:"NATS_STREAM" envDefault:"BEHEMUX_EVENTS"`
 }
 
 type S3 struct {

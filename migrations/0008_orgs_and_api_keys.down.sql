@@ -1,0 +1,5 @@
+DROP INDEX IF EXISTS idx_media_org;
+ALTER TABLE media_assets DROP COLUMN IF EXISTS org_id;
+DROP TABLE IF EXISTS api_keys;
+DROP TABLE IF EXISTS org_memberships;
+DROP TABLE IF EXISTS orgs;

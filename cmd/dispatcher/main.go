@@ -1,4 +1,4 @@
-// cmd/dispatcher moves outbox rows to Kafka.
+// cmd/dispatcher moves outbox rows to NATS JetStream.
 package main
 
 import (
@@ -8,7 +8,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/maczeo11/behemux/internal/outbox"
 	"github.com/maczeo11/behemux/internal/platform/config"
@@ -31,17 +32,27 @@ func main() {
 	pg := postgres.MustConnect(connectCtx, cfg.Postgres.DSN, cfg.Postgres.MaxConns)
 	defer pg.Close()
 
-	client, err := kgo.NewClient(
-		kgo.SeedBrokers(cfg.Kafka.Brokers...),
-		kgo.DefaultProduceTopic(cfg.Kafka.Topic),
-	)
+	nc, err := nats.Connect(cfg.NATS.URL)
 	if err != nil {
-		log.Error("kafka client", "error", err)
+		log.Error("nats connect", "error", err)
 		os.Exit(1)
 	}
-	defer client.Close()
+	defer nc.Close()
 
-	d := outbox.New(&outbox.PGStore{Pool: pg}, client, cfg.Kafka.Topic, 100, 2*time.Second, log)
+	js, err := jetstream.New(nc)
+	if err != nil {
+		log.Error("jetstream init", "error", err)
+		os.Exit(1)
+	}
+	if _, err := js.CreateOrUpdateStream(connectCtx, jetstream.StreamConfig{
+		Name:     cfg.NATS.Stream,
+		Subjects: []string{"behemux.events.>"},
+	}); err != nil {
+		log.Error("jetstream stream", "error", err)
+		os.Exit(1)
+	}
+
+	d := outbox.New(&outbox.PGStore{Pool: pg}, &outbox.JetStreamPublisher{JS: js}, "behemux.events", 100, 2*time.Second, log)
 	if err := d.Run(ctx); err != nil {
 		log.Error("dispatcher stopped with error", "error", err)
 		os.Exit(1)

@@ -14,7 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/maczeo11/behemux/internal/media"
 	"github.com/maczeo11/behemux/internal/media/transcode"
@@ -64,24 +65,33 @@ func main() {
 		log,
 	)
 
-	// The Kafka consumer turns media.uploaded events into jobs, which the
-	// worker then claims from Postgres. If Kafka is down the worker still
+	// The NATS JetStream consumer turns media.uploaded events into jobs, which
+	// the worker then claims from Postgres. If NATS is down the worker still
 	// drains jobs already in the queue.
 	var wg sync.WaitGroup
-	if client, cerr := kgo.NewClient(
-		kgo.SeedBrokers(cfg.Kafka.Brokers...),
-		kgo.ConsumeTopics(cfg.Kafka.Topic),
-		kgo.ConsumerGroup("behemux-transcoder"),
-	); cerr == nil {
-		defer client.Close()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			cons := media.NewConsumer(client, jobRepo, cfg.Kafka.Topic, log)
-			if err := cons.Run(ctx); err != nil {
-				log.Warn("consumer stopped", "error", err)
+	if nc, nerr := nats.Connect(cfg.NATS.URL); nerr == nil {
+		defer nc.Close()
+		if js, jerr := jetstream.New(nc); jerr == nil {
+			if _, serr := js.CreateOrUpdateStream(connectCtx, jetstream.StreamConfig{
+				Name:     cfg.NATS.Stream,
+				Subjects: []string{"behemux.events.>"},
+			}); serr == nil {
+				if cons, cerr := js.CreateOrUpdateConsumer(connectCtx, cfg.NATS.Stream, jetstream.ConsumerConfig{
+					Durable:       "behemux-transcoder",
+					AckPolicy:     jetstream.AckExplicitPolicy,
+					FilterSubject: "behemux.events.media.uploaded",
+				}); cerr == nil {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						c := media.NewConsumer(cons, jobRepo, log)
+						if err := c.Run(ctx); err != nil {
+							log.Warn("consumer stopped", "error", err)
+						}
+					}()
+				}
 			}
-		}()
+		}
 	}
 
 	if err := worker.Run(ctx); err != nil {
