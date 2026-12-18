@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -39,6 +40,10 @@ type agentClient struct {
 
 func main() {
 	apiURL := strings.TrimRight(envOr("BEHEMUX_API_URL", "http://localhost:8080"), "/")
+	if u, err := url.Parse(apiURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		fmt.Fprintf(os.Stderr, "invalid BEHEMUX_API_URL %q\n", apiURL)
+		os.Exit(1)
+	}
 	workerToken := os.Getenv("BEHEMUX_WORKER_TOKEN")
 	workerID := os.Getenv("BEHEMUX_WORKER_ID")
 	apiKey := os.Getenv("BEHEMUX_API_KEY")
@@ -293,7 +298,7 @@ func (a *agentClient) postJSON(ctx context.Context, route, bearer string, body a
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+route, bytes.NewReader(raw))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+route, bytes.NewReader(raw)) //nolint:gosec // baseURL is validated operator config; route is an internal API path
 	if err != nil {
 		return err
 	}
@@ -301,7 +306,7 @@ func (a *agentClient) postJSON(ctx context.Context, route, bearer string, body a
 	if bearer != "" {
 		req.Header.Set("Authorization", "Bearer "+bearer)
 	}
-	resp, err := a.http.Do(req)
+	resp, err := a.http.Do(req) //nolint:gosec // target is validated BEHEMUX_API_URL
 	if err != nil {
 		return err
 	}
