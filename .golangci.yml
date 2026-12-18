@@ -1,0 +1,37 @@
+# Linters that catch real bugs rather than style opinions.
+version: "2"
+
+linters:
+  enable:
+    - errcheck        # unchecked errors
+    - govet
+    - staticcheck
+    - ineffassign
+    - bodyclose       # unclosed HTTP response bodies
+    - rowserrcheck    # unchecked sql.Rows.Err()
+    - sqlclosecheck
+    - noctx           # HTTP requests without a context
+    - contextcheck
+    - depguard        # enforce the platform -> domain direction
+    - gosec
+
+  settings:
+    depguard:
+      rules:
+        # platform/* is infrastructure. It must never import a domain package.
+        platform-is-pure:
+          files:
+            - "**/internal/platform/**"
+          deny:
+            - pkg: "github.com/maczeo11/behemux/internal/media"
+              desc: "platform must not import domain packages"
+            - pkg: "github.com/maczeo11/behemux/internal/outbox"
+              desc: "platform must not import domain packages"
+
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - gosec
+          - errcheck
+          - noctx

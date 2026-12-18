@@ -1,0 +1,8 @@
+# TLS termination in front of the API on a Linux host. Caddy obtains and
+# renews a Let's Encrypt certificate for API_DOMAIN on its own; ports 80 and
+# 443 must be open.
+#
+# Without a domain of your own, <ip-with-dashes>.sslip.io resolves to the IP.
+{$API_DOMAIN} {
+	reverse_proxy 127.0.0.1:{$API_PORT:8080}
+}
