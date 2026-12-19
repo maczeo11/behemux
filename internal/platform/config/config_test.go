@@ -10,8 +10,7 @@ func validConfig(env string) Config {
 	return Config{
 		Env: env, OutboxPollInterval: 2 * time.Second,
 		JWT: JWT{
-			AccessSecret:  strings.Repeat("a", 32),
-			RefreshSecret: strings.Repeat("b", 32),
+			AccessSecret: strings.Repeat("a", 32),
 		},
 		Transcode: Transcode{Concurrency: 1},
 	}
@@ -43,7 +42,7 @@ func TestValidate_DemoLoginAllowedInProduction(t *testing.T) {
 
 func TestMetricsTokenValidation(t *testing.T) {
 	cfg := validConfig("production")
-	for _, token := range []string{"short", cfg.JWT.AccessSecret, cfg.JWT.RefreshSecret} {
+	for _, token := range []string{"short", cfg.JWT.AccessSecret} {
 		cfg.MetricsToken = token
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "METRICS_TOKEN") {
 			t.Fatal("invalid operator credential accepted")

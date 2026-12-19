@@ -15,7 +15,6 @@ const (
 	CallerIDKey = "caller_id"
 	OrgIDKey    = "org_id"
 	ScopesKey   = "auth_scopes"
-	ClaimsKey   = "jwt_claims"
 )
 
 // SetCallerID sets the authenticated caller's UUID in the gin context.
@@ -65,11 +64,6 @@ func HasScope(c *gin.Context, want string) bool {
 // CallerID retrieves the authenticated caller's UUID from the gin context.
 func CallerID(c *gin.Context) (uuid.UUID, bool) {
 	if v, exists := c.Get(CallerIDKey); exists {
-		if id, ok := v.(uuid.UUID); ok && id != uuid.Nil {
-			return id, true
-		}
-	}
-	if v, exists := c.Get("user_id"); exists {
 		if id, ok := v.(uuid.UUID); ok && id != uuid.Nil {
 			return id, true
 		}

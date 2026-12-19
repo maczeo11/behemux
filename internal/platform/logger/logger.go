@@ -1,17 +1,14 @@
-// Package logger configures slog and carries it on the context.
+// Package logger configures slog.
 //
 // Redaction is handled here rather than at call sites, because a call site that
 // has to remember to redact is a call site that will eventually forget.
 package logger
 
 import (
-	"context"
 	"log/slog"
 	"os"
 	"strings"
 )
-
-type ctxKey struct{}
 
 // sensitive keys are replaced wholesale. Matching is substring and
 // case-insensitive so "webhook_secret" and "Authorization" both hit.
@@ -50,18 +47,4 @@ func New(env, service, version string) *slog.Logger {
 		slog.String("service", service),
 		slog.String("version", version),
 	)
-}
-
-// Into stores a logger on the context.
-func Into(ctx context.Context, l *slog.Logger) context.Context {
-	return context.WithValue(ctx, ctxKey{}, l)
-}
-
-// From retrieves the request-scoped logger, falling back to the default so a
-// missing logger never panics in a handler.
-func From(ctx context.Context) *slog.Logger {
-	if l, ok := ctx.Value(ctxKey{}).(*slog.Logger); ok && l != nil {
-		return l
-	}
-	return slog.Default()
 }

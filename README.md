@@ -145,7 +145,7 @@ internal/
   media/           Uploads, job queue, NATS JetStream consumer, HLS playback
     transcode/     ffprobe validation, ABR ladder, FFmpeg runner, whitelist
   outbox/          SKIP LOCKED outbox dispatcher
-  platform/        Config, errors, logging, S3, postgres, crypto
+  platform/        Config, errors, logging, S3, postgres
 migrations/        Embedded SQL migrations (0001-0012)
 deploy/            Docker Compose + Caddyfile
 scripts/           FFmpeg smoke test helper

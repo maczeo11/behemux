@@ -80,7 +80,7 @@ services:
       timeout: 3s
       retries: 10
 
-  # One-shot: create private buckets, then exit.
+  # One-shot: create the private bucket, then exit.
   minio-init:
     image: minio/mc:latest
     depends_on:
@@ -90,10 +90,8 @@ services:
       /bin/sh -c "
       mc alias set local http://minio:9000 minioadmin minioadmin &&
       mc mb --ignore-existing local/behemux-originals &&
-      mc mb --ignore-existing local/behemux-media &&
       mc anonymous set none local/behemux-originals &&
-      mc anonymous set none local/behemux-media &&
-      echo 'buckets ready'
+      echo 'bucket ready'
       "
 
 volumes:

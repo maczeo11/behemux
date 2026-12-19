@@ -10,15 +10,11 @@ import (
 type Kind string
 
 const (
-	KindInvalid       Kind = "INVALID"       // 400 - malformed or failed validation
-	KindUnauthorized  Kind = "UNAUTHORIZED"  // 401 - no or bad credentials
-	KindForbidden     Kind = "FORBIDDEN"     // 403 - authenticated, not allowed
-	KindNotFound      Kind = "NOT_FOUND"     // 404
-	KindConflict      Kind = "CONFLICT"      // 409 - state machine or uniqueness
-	KindUnprocessable Kind = "UNPROCESSABLE" // 422 - semantically wrong
-	KindRateLimited   Kind = "RATE_LIMITED"  // 429
-	KindInternal      Kind = "INTERNAL"      // 500
-	KindUnavailable   Kind = "UNAVAILABLE"   // 503 - a dependency is down
+	KindInvalid      Kind = "INVALID"      // 400 - malformed or failed validation
+	KindUnauthorized Kind = "UNAUTHORIZED" // 401 - no or bad credentials
+	KindForbidden    Kind = "FORBIDDEN"    // 403 - authenticated, not allowed
+	KindNotFound     Kind = "NOT_FOUND"    // 404
+	KindConflict     Kind = "CONFLICT"     // 409 - state machine or uniqueness
 )
 
 // Error has a code for clients and a cause for logs.
@@ -61,18 +57,6 @@ func NotFound(code, format string, a ...any) *Error {
 func Conflict(code, format string, a ...any) *Error {
 	return newf(KindConflict, code, format, a...)
 }
-func Unprocessable(code, format string, a ...any) *Error {
-	return newf(KindUnprocessable, code, format, a...)
-}
-func RateLimited(code, format string, a ...any) *Error {
-	return newf(KindRateLimited, code, format, a...)
-}
-func Internal(code, format string, a ...any) *Error {
-	return newf(KindInternal, code, format, a...)
-}
-func Unavailable(code, format string, a ...any) *Error {
-	return newf(KindUnavailable, code, format, a...)
-}
 
 // HTTPStatus maps an error to a status code. Unknown errors get 500.
 func HTTPStatus(err error) int {
@@ -91,12 +75,6 @@ func HTTPStatus(err error) int {
 		return http.StatusNotFound
 	case KindConflict:
 		return http.StatusConflict
-	case KindUnprocessable:
-		return http.StatusUnprocessableEntity
-	case KindRateLimited:
-		return http.StatusTooManyRequests
-	case KindUnavailable:
-		return http.StatusServiceUnavailable
 	default:
 		return http.StatusInternalServerError
 	}

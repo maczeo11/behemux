@@ -196,7 +196,6 @@ func JWTAuthMiddleware(secret string, allowDevIdentityHeader bool) gin.HandlerFu
 				}
 				if uid, err := uuid.Parse(userIDStr); err == nil && uid != uuid.Nil {
 					httpx.SetCallerID(c, uid)
-					c.Set(httpx.ClaimsKey, claims)
 				}
 			}
 		}

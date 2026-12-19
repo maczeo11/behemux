@@ -72,14 +72,10 @@ type S3 struct {
 	SecretKey       string `env:"S3_SECRET_KEY,required"`
 	Region          string `env:"S3_REGION" envDefault:"us-east-1"`
 	BucketOriginals string `env:"S3_BUCKET_ORIGINALS" envDefault:"behemux-originals"`
-	BucketMedia     string `env:"S3_BUCKET_MEDIA"     envDefault:"behemux-media"`
 }
 
 type JWT struct {
-	AccessSecret  string        `env:"JWT_ACCESS_SECRET,required"`
-	RefreshSecret string        `env:"JWT_REFRESH_SECRET,required"`
-	AccessTTL     time.Duration `env:"JWT_ACCESS_TTL"  envDefault:"15m"`
-	RefreshTTL    time.Duration `env:"JWT_REFRESH_TTL" envDefault:"720h"`
+	AccessSecret string `env:"JWT_ACCESS_SECRET,required"`
 }
 
 type Transcode struct {
@@ -96,7 +92,7 @@ func (c Config) Validate() error {
 	if c.OutboxPollInterval < 50*time.Millisecond {
 		errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be at least 50ms"))
 	}
-	if c.MetricsToken != "" && (len(c.MetricsToken) < 32 || c.MetricsToken == c.JWT.AccessSecret || c.MetricsToken == c.JWT.RefreshSecret) {
+	if c.MetricsToken != "" && (len(c.MetricsToken) < 32 || c.MetricsToken == c.JWT.AccessSecret) {
 		errs = append(errs, errors.New("METRICS_TOKEN must be a dedicated secret of at least 32 bytes"))
 	}
 	if c.NATS.Stream != "" && (c.NATS.Replicas < 1 || c.NATS.Replicas > 5 || c.NATS.MaxBytes <= 0 || c.NATS.MaxAge < 2*time.Minute) {
@@ -105,13 +101,6 @@ func (c Config) Validate() error {
 
 	if len(c.JWT.AccessSecret) < 32 {
 		errs = append(errs, errors.New("JWT_ACCESS_SECRET must be at least 32 bytes"))
-	}
-	if len(c.JWT.RefreshSecret) < 32 {
-		errs = append(errs, errors.New("JWT_REFRESH_SECRET must be at least 32 bytes"))
-	}
-	// if they match, an access token works as a refresh token
-	if c.JWT.AccessSecret == c.JWT.RefreshSecret {
-		errs = append(errs, errors.New("JWT access and refresh secrets must differ"))
 	}
 	if mode := c.Transcode.Mode; mode != "" && mode != "direct" && mode != "agent" {
 		errs = append(errs, errors.New("TRANSCODE_MODE must be agent or direct"))

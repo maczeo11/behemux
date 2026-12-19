@@ -18,7 +18,6 @@ type Config struct {
 	AccessKey      string
 	SecretKey      string
 	Region         string
-	UseSSL         bool
 }
 
 type Store struct {
@@ -30,7 +29,7 @@ type Store struct {
 // New builds a store with separate internal/public clients.
 func New(cfg Config, bucket string) (*Store, error) {
 	mk := func(endpoint string) (*minio.Client, error) {
-		host, secure, err := splitEndpoint(endpoint, cfg.UseSSL)
+		host, secure, err := splitEndpoint(endpoint)
 		if err != nil {
 			return nil, err
 		}
@@ -56,13 +55,13 @@ func New(cfg Config, bucket string) (*Store, error) {
 }
 
 // splitEndpoint handles both "host:port" and full URLs.
-func splitEndpoint(endpoint string, defaultSSL bool) (string, bool, error) {
+func splitEndpoint(endpoint string) (string, bool, error) {
 	if endpoint == "" {
 		return "", false, fmt.Errorf("empty endpoint")
 	}
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" {
-		return endpoint, defaultSSL, nil // already host:port
+		return endpoint, false, nil // already host:port
 	}
 	return u.Host, u.Scheme == "https", nil
 }
