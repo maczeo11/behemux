@@ -8,11 +8,11 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/maczeo11/behemux/internal/outbox"
 	"github.com/maczeo11/behemux/internal/platform/config"
+	"github.com/maczeo11/behemux/internal/platform/events"
 	"github.com/maczeo11/behemux/internal/platform/logger"
 	"github.com/maczeo11/behemux/internal/platform/postgres"
 )
@@ -32,29 +32,11 @@ func main() {
 	pg := postgres.MustConnect(connectCtx, cfg.Postgres.DSN, cfg.Postgres.MaxConns)
 	defer pg.Close()
 
-	nc, err := nats.Connect(cfg.NATS.URL)
-	if err != nil {
-		log.Error("nats connect", "error", err)
-		os.Exit(1)
-	}
-	defer nc.Close()
-
-	js, err := jetstream.New(nc)
-	if err != nil {
-		log.Error("jetstream init", "error", err)
-		os.Exit(1)
-	}
-	if _, err := js.CreateOrUpdateStream(connectCtx, jetstream.StreamConfig{
-		Name:     cfg.NATS.Stream,
-		Subjects: []string{"behemux.events.>"},
-	}); err != nil {
-		log.Error("jetstream stream", "error", err)
-		os.Exit(1)
-	}
-
-	d := outbox.New(&outbox.PGStore{Pool: pg}, &outbox.JetStreamPublisher{JS: js}, "behemux.events", 100, 2*time.Second, log)
-	if err := d.Run(ctx); err != nil {
-		log.Error("dispatcher stopped with error", "error", err)
-		os.Exit(1)
-	}
+	events.Run(ctx, cfg.NATS.URL, log, func(ctx context.Context, js jetstream.JetStream) error {
+		if err := events.Provision(ctx, js, cfg.NATS); err != nil {
+			return err
+		}
+		d := outbox.New(&outbox.PGStore{Pool: pg}, &outbox.JetStreamPublisher{JS: js}, events.Prefix, 100, cfg.OutboxPollInterval, log)
+		return d.Run(ctx)
+	})
 }

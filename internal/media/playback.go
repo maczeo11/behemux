@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -123,7 +124,13 @@ func (h *PlaybackHandler) Variant(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	out, err := transcode.RewriteVariantPlaylist(raw, asset.ID.String(), asset.PipelineVersion, rung, playbackPresigner{
+	// Resolve segments within the winning attempt. Legacy playlists use the rung directory.
+	dir := rung
+	base := transcode.RenditionPrefix(asset.ID.String(), asset.PipelineVersion, rung)
+	if attempt := path.Base(path.Dir(rungKey)); strings.HasPrefix(attempt, "attempt-") && path.Dir(path.Dir(rungKey)) == base {
+		dir = path.Join(rung, attempt)
+	}
+	out, err := transcode.RewriteVariantPlaylist(raw, asset.ID.String(), asset.PipelineVersion, dir, playbackPresigner{
 		ctx:   c.Request.Context(),
 		store: h.store,
 		ttl:   h.segmentTTL,
@@ -139,6 +146,10 @@ func (h *PlaybackHandler) Variant(c *gin.Context) {
 // upload handlers. The routes are additionally registered behind RequireAuth;
 // this keeps the handler safe when unit-tested or re-mounted.
 func requirePlaybackCaller(c *gin.Context) bool {
+	if !httpx.HasScope(c, "playback") {
+		httpx.Abort(c, errs.Forbidden("FORBIDDEN", "playback scope required"))
+		return false
+	}
 	if _, ok := httpx.CallerID(c); !ok {
 		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "authentication required"))
 		return false
@@ -148,6 +159,34 @@ func requirePlaybackCaller(c *gin.Context) bool {
 
 // loadReadyAsset resolves :id to a playable asset.
 func (h *PlaybackHandler) loadReadyAsset(c *gin.Context) (*PlaybackAsset, bool) {
+	asset, ok := h.loadAsset(c)
+	if !ok {
+		return nil, false
+	}
+	if asset.Status != "READY" || asset.MasterKey == "" {
+		httpx.Abort(c, errs.Conflict("VIDEO_NOT_READY", "video is not ready for playback (status %s)", asset.Status))
+		return nil, false
+	}
+	return asset, true
+}
+
+// Status returns the current pipeline state without disclosing private object keys.
+func (h *PlaybackHandler) Status(c *gin.Context) {
+	if !requirePlaybackCaller(c) {
+		return
+	}
+	a, ok := h.loadAsset(c)
+	if !ok {
+		return
+	}
+	data := gin.H{"asset_id": a.ID, "status": a.Status, "progress": a.Progress}
+	if a.Status == "READY" {
+		data["master_url"] = "/api/v1/videos/" + a.ID.String() + "/master.m3u8"
+	}
+	httpx.OK(c, data)
+}
+
+func (h *PlaybackHandler) loadAsset(c *gin.Context) (*PlaybackAsset, bool) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		httpx.Abort(c, errs.Invalid("INVALID_ID", "asset id is not a uuid"))
@@ -162,8 +201,10 @@ func (h *PlaybackHandler) loadReadyAsset(c *gin.Context) (*PlaybackAsset, bool) 
 		_ = c.Error(err)
 		return nil, false
 	}
-	if asset.Status != "READY" || asset.MasterKey == "" {
-		httpx.Abort(c, errs.Conflict("VIDEO_NOT_READY", "video is not ready for playback (status %s)", asset.Status))
+	caller, _ := httpx.CallerID(c)
+	org, scoped := httpx.OrgID(c)
+	if (scoped && (asset.OrgID == nil || *asset.OrgID != org)) || (!scoped && asset.OwnerID != caller) {
+		httpx.Abort(c, errs.NotFound("ASSET_NOT_FOUND", "asset not found"))
 		return nil, false
 	}
 	return asset, true
@@ -174,9 +215,12 @@ func (h *PlaybackHandler) loadReadyAsset(c *gin.Context) (*PlaybackAsset, bool) 
 // on the asset are accepted: a master playlist referencing anything else is
 // treated as corrupt rather than served.
 func rewriteMasterRefs(raw []byte, asset *PlaybackAsset) ([]byte, error) {
-	known := make(map[string]bool, len(asset.Rungs))
+	known := make(map[string]string, len(asset.Rungs))
 	for _, r := range asset.Rungs {
-		known[r.Name] = true
+		known[r.Name+"/index.m3u8"] = r.Name
+		if dir := path.Base(path.Dir(r.Key)); strings.HasPrefix(dir, "attempt-") {
+			known[path.Join(r.Name, dir, "index.m3u8")] = r.Name
+		}
 	}
 	var out bytes.Buffer
 	sc := bufio.NewScanner(bytes.NewReader(raw))
@@ -188,8 +232,8 @@ func rewriteMasterRefs(raw []byte, asset *PlaybackAsset) ([]byte, error) {
 			out.WriteByte('\n')
 			continue
 		}
-		rung, file, ok := strings.Cut(line, "/")
-		if !ok || file != "index.m3u8" || !rungNamePattern.MatchString(rung) || !known[rung] {
+		rung, ok := known[line]
+		if !ok || !rungNamePattern.MatchString(rung) {
 			return nil, fmt.Errorf("unexpected variant reference in master playlist: %q", line)
 		}
 		out.WriteString("variants/" + rung + "/index.m3u8\n")

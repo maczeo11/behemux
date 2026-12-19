@@ -1,0 +1,35 @@
+# Local failover lab. Run separately from the single NATS service.
+name: behemux-jetstream-lab
+x-node: &node
+  image: nats:2.10.29-alpine
+  restart: unless-stopped
+  command: ["-c", "/etc/nats/lab.conf"]
+services:
+  nats-a:
+    <<: *node
+    environment:
+      NODE_NAME: nats-a
+    ports: ["127.0.0.1:14222:4222"]
+    volumes:
+      - ./nats-lab.conf:/etc/nats/lab.conf:ro
+      - data-a:/data
+  nats-b:
+    <<: *node
+    environment:
+      NODE_NAME: nats-b
+    ports: ["127.0.0.1:14223:4222"]
+    volumes:
+      - ./nats-lab.conf:/etc/nats/lab.conf:ro
+      - data-b:/data
+  nats-c:
+    <<: *node
+    environment:
+      NODE_NAME: nats-c
+    ports: ["127.0.0.1:14224:4222"]
+    volumes:
+      - ./nats-lab.conf:/etc/nats/lab.conf:ro
+      - data-c:/data
+volumes:
+  data-a:
+  data-b:
+  data-c:

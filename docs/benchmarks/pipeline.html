@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Behemux • Local pipeline benchmark</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:16px/1.55 system-ui,sans-serif;background:#f6f7f3;color:#123036}main{max-width:960px;margin:0 auto;padding:48px 5%}header{display:flex;justify-content:space-between;color:#126a67;font:600 13px monospace;letter-spacing:1px}h1{font-size:clamp(34px,6vw,52px);letter-spacing:-2px;line-height:1.08;margin:34px 0 12px}h2{font-size:23px;margin:0 0 14px;letter-spacing:-.6px}p{color:#465f64;margin:10px 0}section{padding:26px 0;border-top:1px solid #c9d6d1;margin-top:24px}
+select{cursor:pointer;background:white;font:inherit;border:1px solid #9ab3ae;border-radius:6px;padding:8px;max-width:100%}
+.row{display:grid;align-items:center;grid-template-columns:78px 1fr 75px;gap:8px;margin:24px 0;font-variant-numeric:tabular-nums}
+.track{height:30px;background:#e6ebe6;position:relative;border-radius:3px}
+.bar{height:100%;background:#098477;border-radius:3px}
+.dot{position:absolute;width:8px;height:8px;border-radius:50%;background:#123036;border:1px solid white;transform:translate(-50%,-50%)}
+.row b{text-align:right}small,caption{font-size:14px;color:#476465}table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;white-space:nowrap}th,td{text-align:right;padding:9px 8px;border-bottom:1px solid #d4dfd9}th{font-size:13px;color:#446466}th:first-child,td:first-child{text-align:left}details{margin-top:16px}summary{cursor:pointer;color:#066f65;font-weight:600}.scroll{overflow:auto}.timeline{display:flex;gap:2px;height:25px;margin:18px 0}.timeline i{display:block;background:#133d47}.timeline i:nth-child(2){background:#db8429}.timeline i:nth-child(3){background:#098477}footer{font-size:14px;color:#53686c;margin:24px 0}
+</style>
+<main>
+<header><span>BEHEMUX / AGENT PIPELINE</span><span>LOCAL RUN</span></header>
+<h1>How many agents help?</h1>
+<p>Four six-second videos per burst. Six bursts at each worker count. Every video produced 360p and 240p renditions plus a poster. Each worker ran on the same Windows host.</p>
+<section>
+<label for="metric">Compare &nbsp;</label><select id="metric"></select>
+<div id="bars"></div>
+<small>Bars show medians. “2 fast” uses two agents and a 250 ms outbox poll instead of the default two seconds. Each dot shows one burst, scaled from zero. Choose a metric to change the comparison.</small>
+<p id="explain"></p>
+</section>
+<section>
+<h2>Batch results</h2>
+<div class="scroll"><table id="medians"></table></div>
+<small>Queue percentiles use 16 first claims per burst. The table shows the median of each burst statistic.</small>
+<details><summary>Inspect all 24 bursts</summary><div class="scroll"><table id="raw"></table></div></details>
+</section>
+<section>
+<h2>One worker stopped reporting</h2>
+<p id="outage"></p>
+<div class="timeline" id="timeline"></div>
+<small>Dark blue covers the lease period, orange the delay until reassignment, and green the remaining work before READY. The timeline shows the middle trial by reassignment time. Each trial used one slot.</small>
+</section>
+<details><summary>Inspect three recovery trials</summary><div class="scroll"><table><thead><tr><th>Trial</th><th>Reclaim (s)</th><th>After expiry (s)</th><th>Ready (s)</th></tr></thead><tbody><tr><td>1</td><td>61.827</td><td>1.829</td><td>63.841</td></tr><tr><td>2</td><td>61.717</td><td>1.718</td><td>63.739</td></tr><tr><td>3</td><td>61.946</td><td>1.948</td><td>63.873</td></tr></tbody></table></div></details>
+<footer>AMD Ryzen 7 7445HS · Windows amd64 · PostgreSQL 18 · NATS 2.10.29 · FFmpeg 9.1<br>
+The storage fixture served requests over loopback. Throughput excludes source upload and provisioning. Utilization measures occupied worker slots. These short bursts do not establish sustained production capacity.</footer>
+</main>
+<script>
+const runs=[{"batch_s":8.018019,"clips":4,"queue_p50_ms":622.082,"queue_p95_ms":4537.889,"ready_p95_s":7.70703475,"tasks_per_s":1.9955053735841732,"util_pct":53.44442311748076,"videos_per_min":29.9325806037626,"workers":1,"dispatch_ms":2000},{"batch_s":8.03427,"clips":4,"queue_p50_ms":577.7175,"queue_p95_ms":4429.45175,"ready_p95_s":7.7228513,"tasks_per_s":1.991469044480706,"util_pct":51.5084755677865,"videos_per_min":29.87203566721059,"workers":1,"dispatch_ms":2000},{"batch_s":8.044793,"clips":4,"queue_p50_ms":642.2574999999999,"queue_p95_ms":4546.126,"ready_p95_s":7.737551149999999,"tasks_per_s":1.9888641012888708,"util_pct":56.42432316157793,"videos_per_min":29.832961519333065,"workers":1,"dispatch_ms":2000},{"batch_s":8.041638,"clips":4,"queue_p50_ms":587.9175,"queue_p95_ms":4428.9667500000005,"ready_p95_s":7.7309024,"tasks_per_s":1.989644398317855,"util_pct":51.3902640233246,"videos_per_min":29.844665974767825,"workers":1,"dispatch_ms":2000},{"batch_s":8.033672,"clips":4,"queue_p50_ms":588.186,"queue_p95_ms":4411.6925,"ready_p95_s":7.72354145,"tasks_per_s":1.9916172828564573,"util_pct":51.64615881753699,"videos_per_min":29.87425924284686,"workers":1,"dispatch_ms":2000},{"batch_s":7.954349,"clips":4,"queue_p50_ms":594.254,"queue_p95_ms":4385.72675,"ready_p95_s":7.642544599999999,"tasks_per_s":2.011478249194246,"util_pct":53.34774725122068,"videos_per_min":30.17217373791369,"workers":1,"dispatch_ms":2000},{"batch_s":4.972025,"clips":4,"queue_p50_ms":373.67650000000003,"queue_p95_ms":3322.15675,"ready_p95_s":4.8216174,"tasks_per_s":3.2180047365007214,"util_pct":48.21359506438523,"videos_per_min":48.27007104751082,"workers":2,"dispatch_ms":2000},{"batch_s":4.973965,"clips":4,"queue_p50_ms":545.7905,"queue_p95_ms":3241.4114999999997,"ready_p95_s":4.8299335,"tasks_per_s":3.2167496152465893,"util_pct":48.272173205883036,"videos_per_min":48.25124422869884,"workers":2,"dispatch_ms":2000},{"batch_s":4.975637,"clips":4,"queue_p50_ms":383.35949999999997,"queue_p95_ms":3259.35075,"ready_p95_s":4.8328597,"tasks_per_s":3.2156686671475434,"util_pct":48.11134735110298,"videos_per_min":48.23503000721315,"workers":2,"dispatch_ms":2000},{"batch_s":4.97575,"clips":4,"queue_p50_ms":550.481,"queue_p95_ms":3249.1895,"ready_p95_s":4.8249873,"tasks_per_s":3.215595638848415,"util_pct":48.115751394262176,"videos_per_min":48.23393458272623,"workers":2,"dispatch_ms":2000},{"batch_s":4.974063,"clips":4,"queue_p50_ms":344.422,"queue_p95_ms":3398.2844999999998,"ready_p95_s":4.8221133,"tasks_per_s":3.216686238191997,"util_pct":48.94986251681975,"videos_per_min":48.250293572879954,"workers":2,"dispatch_ms":2000},{"batch_s":4.975379,"clips":4,"queue_p50_ms":399.285,"queue_p95_ms":3366.376,"ready_p95_s":4.8277325,"tasks_per_s":3.2158354167592056,"util_pct":49.680687642087165,"videos_per_min":48.237531251388084,"workers":2,"dispatch_ms":2000},{"batch_s":4.968337,"clips":4,"queue_p50_ms":294.2555,"queue_p95_ms":3223.81675,"ready_p95_s":4.80201695,"tasks_per_s":3.2203934636478966,"util_pct":24.96251260733722,"videos_per_min":48.30590195471845,"workers":4,"dispatch_ms":2000},{"batch_s":4.968921,"clips":4,"queue_p50_ms":493.443,"queue_p95_ms":2501.33875,"ready_p95_s":4.828288799999999,"tasks_per_s":3.2200149690445876,"util_pct":32.10731766514299,"videos_per_min":48.30022453566881,"workers":4,"dispatch_ms":2000},{"batch_s":4.969254,"clips":4,"queue_p50_ms":525.827,"queue_p95_ms":2396.33275,"ready_p95_s":4.8320763,"tasks_per_s":3.219799189174069,"util_pct":27.722224502913317,"videos_per_min":48.296987837611034,"workers":4,"dispatch_ms":2000},{"batch_s":4.090946,"clips":4,"queue_p50_ms":750.0955,"queue_p95_ms":2087.8709999999996,"ready_p95_s":4.08044955,"tasks_per_s":3.9110758245158945,"util_pct":39.475136068772365,"videos_per_min":58.66613736773842,"workers":4,"dispatch_ms":2000},{"batch_s":4.965842,"clips":4,"queue_p50_ms":516.3755,"queue_p95_ms":2429.105,"ready_p95_s":4.82287995,"tasks_per_s":3.2220114937205007,"util_pct":27.285845985434094,"videos_per_min":48.33017240580751,"workers":4,"dispatch_ms":2000},{"batch_s":4.967508,"clips":4,"queue_p50_ms":534.2009999999999,"queue_p95_ms":2385.80125,"ready_p95_s":4.82053505,"tasks_per_s":3.2209308973432957,"util_pct":26.33573010853732,"videos_per_min":48.31396346014944,"workers":4,"dispatch_ms":2000},{"batch_s":3.171225,"clips":4,"dispatch_ms":250,"queue_p50_ms":450.0845,"queue_p95_ms":1604.14725,"ready_p95_s":3.0809707,"tasks_per_s":5.045368903184101,"util_pct":78.00558143934914,"videos_per_min":75.68053354776151,"workers":2},{"batch_s":3.071321,"clips":4,"dispatch_ms":250,"queue_p50_ms":307.1765,"queue_p95_ms":1655.187,"ready_p95_s":2.9462694999999997,"tasks_per_s":5.2094847786994585,"util_pct":81.05250151319252,"videos_per_min":78.14227168049187,"workers":2},{"batch_s":3.187579,"clips":4,"dispatch_ms":250,"queue_p50_ms":305.13749999999993,"queue_p95_ms":1721.74475,"ready_p95_s":3.0974253,"tasks_per_s":5.019483438684971,"util_pct":83.89067376839914,"videos_per_min":75.29225158027457,"workers":2},{"batch_s":3.324269,"clips":4,"dispatch_ms":250,"queue_p50_ms":387.87850000000003,"queue_p95_ms":1552.3570000000002,"ready_p95_s":3.2009035499999996,"tasks_per_s":4.813088230826085,"util_pct":80.22083952893102,"videos_per_min":72.19632346239128,"workers":2},{"batch_s":3.051671,"clips":4,"dispatch_ms":250,"queue_p50_ms":448.14200000000005,"queue_p95_ms":1595.51025,"ready_p95_s":2.9638967999999997,"tasks_per_s":5.243029146982097,"util_pct":83.39070627207192,"videos_per_min":78.64543720473145,"workers":2},{"batch_s":3.323708,"clips":4,"dispatch_ms":250,"queue_p50_ms":312.61899999999997,"queue_p95_ms":1756.0194999999999,"ready_p95_s":3.2006270499999996,"tasks_per_s":4.813900619428662,"util_pct":76.49844691531266,"videos_per_min":72.20850929142993,"workers":2}];
+const failures=[{"batch_s":64.000865,"clips":1,"post_expiry_s":1.829359,"queue_p50_ms":31161.935500000003,"queue_p95_ms":62529.5171,"ready_p95_s":64.000865,"reclaim_s":61.827385,"restore_s":63.840598,"workers":1,"dispatch_ms":2000},{"batch_s":63.916516,"clips":1,"dispatch_ms":2000,"post_expiry_s":1.718352,"queue_p50_ms":31103.109999999997,"queue_p95_ms":62406.91075,"ready_p95_s":63.916516,"reclaim_s":61.716724,"restore_s":63.738958,"workers":1},{"batch_s":64.046854,"clips":1,"dispatch_ms":2000,"post_expiry_s":1.947794,"queue_p50_ms":31240.9855,"queue_p95_ms":62697.49895,"ready_p95_s":64.046854,"reclaim_s":61.946046,"restore_s":63.873302,"workers":1}];
+const failure=failures.slice().sort((a,b)=>a.reclaim_s-b.reclaim_s)[1];
+const defs=[
+['videos_per_min','Videos per minute','Videos/min','Completed videos per minute, extrapolated from the time between the first job creation and the last job completion.'],
+['queue_p95_ms','Queue p95 (seconds)','Q95 s','95th percentile time between a task entering the queue and its first claim.'],
+['queue_p50_ms','Queue median (seconds)','Q50 s','Median time waiting for a first claim. A slow first wake-up can raise the tail even when the median is low.'],
+['util_pct','Slot utilization (%)','Busy %','Sum of successful lease durations divided by available slot-seconds. Waiting for tasks or master assembly lowers this percentage.'],
+['batch_s','Batch time (seconds)','Batch s','Elapsed time to finish all four videos, including master playlist assembly.'],
+['tasks_per_s','Agent tasks per second','Tasks/s','Each video has one probe, two encodes and one poster. The API assembles the master separately.'],
+['ready_p95_s','Time to READY p95 (seconds)','Ready p95 s','The 95th percentile across four job durations in each burst. This small sample is sensitive to the last completion.']];
+const byId=id=>document.getElementById(id);
+const picker=byId('metric');
+const groups=[1,2,4].map(n=>runs.filter(r=>r.workers===n&&r.dispatch_ms===2000));
+groups.push(runs.filter(r=>r.dispatch_ms===250));
+const label=r=>r.workers+(r.dispatch_ms===250?' fast':'');
+const val=(row,key)=>row[key]/(key.endsWith('_ms')?1000:1);
+function median(group,k){let a=group.map(r=>val(r,k)).sort((a,b)=>a-b);return (a[2]+a[3])/2}
+for(const [k,label] of defs)picker.add(new Option(label,k));
+function draw(){
+ const key=picker.value, scale=Math.max(...runs.map(r=>val(r,key)))*1.05;
+ byId('bars').innerHTML=groups.map(group=>{
+ const n=group[0].workers,m=median(group,key);
+ const dots=group.map((r,i)=>'<span class="dot" title="Run '+(i+1)+' · '+val(r,key).toFixed(3)+'" style="left:'+val(r,key)*100/scale+'%;top:'+(15+i*14)+'%"></span>').join('');
+ return '<div class="row"><span>'+(group[0].dispatch_ms===250?'2 fast':n+' agent'+(n===1?'':'s'))+'</span><div class="track"><div class="bar" style="width:'+m*100/scale+'%"></div>'+dots+'</div><b>'+m.toFixed(2)+'</b></div>'
+ }).join('');
+ byId('explain').textContent=defs.find(d=>d[0]===key)[3]
+}
+function table(id,rows){
+ byId(id).innerHTML='<thead><tr><th>Agents</th>'+defs.map(d=>'<th>'+d[2]+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr><td>'+label(Array.isArray(r)?r[0]:r)+'</td>'+defs.map(([k])=>'<td>'+(Array.isArray(r)?median(r,k):val(r,k)).toFixed(2)+'</td>').join('')+'</tr>').join('')+'</tbody>'
+}
+picker.onchange=draw;draw();table('medians',groups);table('raw',runs);
+byId('outage').textContent='Reassigned after '+failure.reclaim_s.toFixed(2)+' s, including '+failure.post_expiry_s.toFixed(2)+' s after lease expiry. The video reached READY at '+failure.restore_s.toFixed(2)+' s.';
+byId('timeline').innerHTML=[failure.reclaim_s-failure.post_expiry_s,failure.post_expiry_s,failure.restore_s-failure.reclaim_s].map(t=>'<i title="'+t.toFixed(3)+' seconds" style="flex:'+t+'"></i>').join('')
+</script></html>

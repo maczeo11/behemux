@@ -42,9 +42,11 @@ func (f *fakePlaybackStore) PresignPublicGet(_ context.Context, key string, _ ti
 	return "https://cdn.test/" + key + "?sig=fake", nil
 }
 
+var videoOwner = uuid.New()
+
 func readyAsset() *PlaybackAsset {
 	return &PlaybackAsset{
-		ID:              uuid.New(),
+		ID: uuid.New(), OwnerID: videoOwner,
 		Status:          "READY",
 		MasterKey:       "renditions/asset-1/v1/master.m3u8",
 		PipelineVersion: 1,
@@ -57,7 +59,7 @@ func readyAsset() *PlaybackAsset {
 
 // authed upstream sets a caller the way RequireAuth would have.
 func withPlaybackCaller(h func(c *gin.Context)) gin.HandlerFunc {
-	caller := uuid.New()
+	caller := videoOwner
 	return func(c *gin.Context) {
 		httpx.SetCallerID(c, caller)
 		h(c)
@@ -253,5 +255,40 @@ func TestPlaybackVariant_InvalidRung(t *testing.T) {
 
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPlaybackIsolation(t *testing.T) {
+	asset := readyAsset()
+	h := NewPlaybackHandler(&fakePlaybackStore{assets: map[uuid.UUID]*PlaybackAsset{asset.ID: asset}})
+	for _, tc := range []struct {
+		name   string
+		owner  uuid.UUID
+		org    uuid.UUID
+		scopes []string
+		want   int
+	}{
+		{"other owner", uuid.New(), uuid.Nil, nil, 404},
+		{"wrong org", asset.OwnerID, uuid.New(), []string{"playback"}, 404},
+		{"worker only", asset.OwnerID, uuid.Nil, []string{"worker"}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := gin.New()
+			r.GET("/videos/:id", func(c *gin.Context) {
+				httpx.SetCallerID(c, tc.owner)
+				if tc.org != uuid.Nil {
+					httpx.SetOrgID(c, tc.org)
+				}
+				if tc.scopes != nil {
+					httpx.SetScopes(c, tc.scopes)
+				}
+				h.Status(c)
+			})
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, httptest.NewRequest("GET", "/videos/"+asset.ID.String(), nil))
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want %d", w.Code, tc.want)
+			}
+		})
 	}
 }

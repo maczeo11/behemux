@@ -1,6 +1,6 @@
 // cmd/agent runs the decoupled BYO Behemux worker (behemux-agent).
 //
-// Unlike cmd/transcoder, this binary holds zero Postgres, Kafka, or S3
+// Unlike cmd/transcoder, this binary holds zero Postgres, NATS, or S3
 // credentials: it authenticates with the control plane over HTTP, claims
 // rung-level tasks, and reads/writes media solely via short-lived presigned URLs.
 package main
@@ -18,6 +18,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,13 +31,15 @@ import (
 var version = "dev"
 
 type agentClient struct {
-	baseURL string
-	token   string
-	http    *http.Client
-	log     *slog.Logger
-	runner  *transcode.Runner
-	prober  *transcode.Prober
-	workDir string
+	baseURL  string
+	token    string
+	http     *http.Client
+	log      *slog.Logger
+	runner   *transcode.Runner
+	prober   *transcode.Prober
+	workDir  string
+	active   atomic.Bool
+	progress atomic.Pointer[transcode.Progress]
 }
 
 func main() {
@@ -82,8 +86,11 @@ func main() {
 		log.Info("registered worker", "worker_id", workerID, "arch", caps.Arch, "encoders", caps.Encoders)
 	}
 
-	go cl.heartbeatLoop(ctx, workerID, caps)
+	var wg sync.WaitGroup
+	wg.Go(func() { cl.heartbeatLoop(ctx, workerID, caps) })
 	cl.pollLoop(ctx, workerID)
+	stop()
+	wg.Wait()
 }
 
 func (a *agentClient) register(ctx context.Context, apiKey, name string, caps hostCaps) (string, string, error) {
@@ -95,7 +102,7 @@ func (a *agentClient) register(ctx context.Context, apiKey, name string, caps ho
 		"free_ram_mb":     caps.FreeRAMMB,
 		"free_disk_mb":    caps.FreeDiskMB,
 		"encoders":        caps.Encoders,
-		"max_concurrency": max(1, caps.CPUCores/2),
+		"max_concurrency": 1,
 		"cost_tier":       envOr("BEHEMUX_COST_TIER", "local"),
 	}
 	var resp struct {
@@ -118,10 +125,14 @@ func (a *agentClient) heartbeatLoop(ctx context.Context, workerID string, caps h
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			active := 0
+			if a.active.Load() {
+				active = 1
+			}
 			_ = a.postJSON(ctx, "/api/v1/workers/"+workerID+"/heartbeat", a.token, map[string]any{
 				"free_ram_mb":  caps.FreeRAMMB,
 				"free_disk_mb": caps.FreeDiskMB,
-				"active_tasks": 0,
+				"active_tasks": active,
 				"status":       "ONLINE",
 			}, nil)
 		}
@@ -129,33 +140,59 @@ func (a *agentClient) heartbeatLoop(ctx context.Context, workerID string, caps h
 }
 
 func (a *agentClient) pollLoop(ctx context.Context, workerID string) {
-	t := time.NewTicker(3 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			a.log.Info("agent stopping")
-			return
-		case <-t.C:
-			var claim struct {
-				Task     *scheduler.Task `json:"task"`
-				InputURL string          `json:"input_url"`
-			}
-			if err := a.postJSON(ctx, "/api/v1/workers/"+workerID+"/claim", a.token, map[string]any{}, &claim); err != nil {
-				a.log.Warn("claim failed", "error", err)
-				continue
-			}
-			if claim.Task == nil {
-				continue
-			}
-			a.executeTask(ctx, claim.Task, claim.InputURL)
+	for ctx.Err() == nil {
+		var claim struct {
+			Task     *scheduler.Task `json:"task"`
+			InputURL string          `json:"input_url"`
 		}
+		if err := a.postJSON(ctx, "/api/v1/workers/"+workerID+"/claim?wait=1", a.token, map[string]any{}, &claim); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			a.log.Warn("claim failed", "error", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+			continue
+		}
+		if claim.Task == nil {
+			continue
+		}
+		a.executeTask(ctx, claim.Task, claim.InputURL)
 	}
 }
 
 func (a *agentClient) executeTask(ctx context.Context, task *scheduler.Task, inputURL string) {
 	log := a.log.With("task_id", task.ID, "type", task.Type, "rung", task.RungName)
-	log.Info("claimed task")
+	log.Info("claimed task", "attempt", task.Attempt)
+	a.active.Store(true)
+	defer a.active.Store(false)
+	a.progress.Store(&transcode.Progress{})
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				p := a.progress.Load()
+				beat, stop := context.WithTimeout(ctx, 10*time.Second)
+				err := a.postJSON(beat, "/api/v1/tasks/"+task.ID.String()+"/heartbeat", a.token, map[string]any{"attempt": task.Attempt, "progress": p.Fraction, "speed": p.Speed}, nil)
+				stop()
+				if err != nil {
+					log.Warn("could not renew task lease", "error", err)
+					cancel()
+					return
+				}
+			}
+		}
+	})
+	defer func() { cancel(); wg.Wait() }()
 
 	var err error
 	var result json.RawMessage
@@ -175,21 +212,29 @@ func (a *agentClient) executeTask(ctx context.Context, task *scheduler.Task, inp
 	}
 
 	if err != nil {
-		log.Error("task failed", "error", err)
-		_ = a.postJSON(ctx, "/api/v1/tasks/"+task.ID.String()+"/fail", a.token, map[string]any{
-			"reason":    err.Error(),
+		if ctx.Err() != nil {
+			return
+		}
+		log.Error("task failed", "error", strings.ReplaceAll(err.Error(), inputURL, "[input]"))
+		if reportErr := a.postJSON(ctx, "/api/v1/tasks/"+task.ID.String()+"/fail", a.token, map[string]any{
+			"attempt": task.Attempt, "reason": string(task.Type) + " failed",
 			"retryable": true,
-		}, nil)
+		}, nil); reportErr != nil {
+			log.Warn("report task failure", "error", reportErr)
+		}
 		return
 	}
 
+	var completion struct {
+		Status string `json:"status"`
+	}
 	if err := a.postJSON(ctx, "/api/v1/tasks/"+task.ID.String()+"/complete", a.token, map[string]any{
-		"result": result,
-	}, nil); err != nil {
+		"attempt": task.Attempt, "result": result,
+	}, &completion); err != nil {
 		log.Error("complete task failed", "error", err)
 		return
 	}
-	log.Info("task succeeded")
+	log.Info("task finished", "status", completion.Status)
 }
 
 func (a *agentClient) runEncodeRung(ctx context.Context, task *scheduler.Task, inputURL string) error {
@@ -208,15 +253,10 @@ func (a *agentClient) runEncodeRung(ctx context.Context, task *scheduler.Task, i
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	if err := a.runner.RunRendition(ctx, inputURL, rung, dir, 0, func(p transcode.Progress) {
-		_ = a.postJSON(ctx, "/api/v1/tasks/"+task.ID.String()+"/heartbeat", a.token, map[string]any{
-			"progress": p.Fraction,
-			"speed":    p.Speed,
-		}, nil)
-	}); err != nil {
+	if err := a.runner.RunRendition(ctx, inputURL, rung, dir, int64(task.DurationSecs*1e6), func(p transcode.Progress) { a.progress.Store(&p) }); err != nil {
 		return err
 	}
-	return a.uploadDirPresigned(ctx, task.ID.String(), dir)
+	return a.uploadDirPresigned(ctx, task, dir)
 }
 
 func (a *agentClient) runPoster(ctx context.Context, task *scheduler.Task, inputURL string) error {
@@ -230,13 +270,13 @@ func (a *agentClient) runPoster(ctx context.Context, task *scheduler.Task, input
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	posterPath := filepath.Join(dir, "poster.webp")
-	if err := a.runner.ExtractPoster(ctx, inputURL, 10, posterPath); err != nil {
+	if err := a.runner.ExtractPoster(ctx, inputURL, task.DurationSecs, posterPath); err != nil {
 		return err
 	}
-	return a.uploadDirPresigned(ctx, task.ID.String(), dir)
+	return a.uploadDirPresigned(ctx, task, dir)
 }
 
-func (a *agentClient) uploadDirPresigned(ctx context.Context, taskID, dir string) error {
+func (a *agentClient) uploadDirPresigned(ctx context.Context, task *scheduler.Task, dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -250,8 +290,8 @@ func (a *agentClient) uploadDirPresigned(ctx context.Context, taskID, dir string
 	var presign struct {
 		URLs map[string]string `json:"urls"`
 	}
-	if err := a.postJSON(ctx, "/api/v1/tasks/"+taskID+"/presign-upload", a.token, map[string]any{
-		"files": files,
+	if err := a.postJSON(ctx, "/api/v1/tasks/"+task.ID.String()+"/presign-upload", a.token, map[string]any{
+		"attempt": task.Attempt, "files": files,
 	}, &presign); err != nil {
 		return err
 	}

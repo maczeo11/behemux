@@ -28,8 +28,8 @@ WITH claimed AS (
      WHERE id = (
          SELECT id
            FROM transcode_jobs
-          WHERE status = 'QUEUED'
-             OR (status = 'RUNNING' AND lease_expires_at < now())
+          WHERE execution_mode='direct' AND (status = 'QUEUED'
+             OR (status = 'RUNNING' AND lease_expires_at < now()))
           ORDER BY (status = 'RUNNING'), created_at
             FOR UPDATE SKIP LOCKED
           LIMIT 1
@@ -63,7 +63,7 @@ func (r *JobRepo) Claim(ctx context.Context, workerID string, leaseTTL time.Dura
 const heartbeatSQL = `
 UPDATE transcode_jobs
    SET lease_expires_at = now() + ($3::double precision * interval '1 second'),
-       progress = $4, speed = $5, tasks = $6
+       progress = $4, speed = $5, tasks = COALESCE($6, tasks)
  WHERE id = $1 AND worker_id = $2 AND status = 'RUNNING'`
 
 func (r *JobRepo) Heartbeat(

@@ -2,7 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -11,14 +13,13 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/maczeo11/behemux/internal/media/transcode"
 	"github.com/maczeo11/behemux/internal/platform/errs"
 	"github.com/maczeo11/behemux/internal/platform/httpx"
 )
 
 const workerContextKey = "behemux_worker"
 
-var safeFilenamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+var segmentName = regexp.MustCompile(`^seg_[0-9]{5}\.ts$`)
 
 // Store captures persistence required by the worker gateway HTTP handlers.
 type Store interface {
@@ -26,23 +27,26 @@ type Store interface {
 	LookupWorkerByToken(ctx context.Context, token string) (*Worker, error)
 	HeartbeatWorker(ctx context.Context, workerID uuid.UUID, freeRAMMB int, freeDiskMB int64, activeTasks int, status string) error
 	ClaimTask(ctx context.Context, w *Worker, leaseTTL time.Duration) (*Task, error)
-	HeartbeatTask(ctx context.Context, taskID, workerID uuid.UUID, leaseTTL time.Duration, progress, speed float64) (bool, error)
-	GetOwnedRunningTask(ctx context.Context, taskID, workerID uuid.UUID) (*Task, error)
-	CompleteTask(ctx context.Context, taskID, workerID uuid.UUID, result []byte) (bool, error)
-	FailTask(ctx context.Context, taskID, workerID uuid.UUID, reason string, retryable bool) error
+	HeartbeatTask(ctx context.Context, taskID, workerID uuid.UUID, attempt int, leaseTTL time.Duration, progress, speed float64) (bool, error)
+	GetOwnedRunningTask(ctx context.Context, taskID, workerID uuid.UUID, attempt int) (*Task, error)
+	CompleteTask(ctx context.Context, taskID, workerID uuid.UUID, attempt int, result []byte) (bool, error)
+	FailTask(ctx context.Context, taskID, workerID uuid.UUID, attempt int, reason string, retryable bool) error
 }
 
 // Presigner issues short-lived object-store URLs for remote workers so workers
 // never hold S3 root credentials.
 type Presigner interface {
+	Get(context.Context, string) (io.ReadCloser, error)
+	Stat(context.Context, string) (int64, string, error)
 	PresignedGetPublic(ctx context.Context, key string, ttl time.Duration) (string, error)
 	PresignedPut(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 
 type Handler struct {
-	store     Store
-	presigner Presigner
-	leaseTTL  time.Duration
+	Notifications *Notifications
+	store         Store
+	presigner     Presigner
+	leaseTTL      time.Duration
 }
 
 func NewHandler(store Store, presigner Presigner) *Handler {
@@ -84,7 +88,8 @@ func currentWorker(c *gin.Context) (*Worker, bool) {
 
 // Register handles POST /api/v1/workers/register.
 func (h *Handler) Register(c *gin.Context) {
-	if _, ok := httpx.CallerID(c); !ok {
+	caller, ok := httpx.CallerID(c)
+	if !ok {
 		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "authentication required"))
 		return
 	}
@@ -125,7 +130,7 @@ func (h *Handler) Register(c *gin.Context) {
 	}
 
 	w, token, err := h.store.RegisterWorker(c.Request.Context(), RegisterWorkerInput{
-		OrgID:          orgPtr,
+		OwnerID: &caller, OrgID: orgPtr,
 		Name:           strings.TrimSpace(body.Name),
 		Arch:           body.Arch,
 		CPUCores:       body.CPUCores,
@@ -174,7 +179,23 @@ func (h *Handler) Claim(c *gin.Context) {
 	if !ok {
 		return
 	}
-	task, err := h.store.ClaimTask(c.Request.Context(), w, h.leaseTTL)
+	ctx := c.Request.Context()
+	var wake <-chan struct{}
+	if h.Notifications != nil && c.Query("wait") == "1" {
+		ch, release := h.Notifications.subscribe(w)
+		defer release()
+		wake = ch
+	}
+	task, err := h.store.ClaimTask(ctx, w, h.leaseTTL)
+	if err == nil && task == nil && wake != nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(20 * time.Second):
+		case <-wake:
+			task, err = h.store.ClaimTask(ctx, w, h.leaseTTL)
+		}
+	}
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -211,7 +232,8 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Files []string `json:"files"`
+		Attempt int      `json:"attempt" binding:"required,min=1"`
+		Files   []string `json:"files"`
 	}
 	if !httpx.BindJSON(c, &body) {
 		return
@@ -220,7 +242,7 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 		httpx.Abort(c, errs.Invalid("INVALID_FILES", "files must contain 1..2000 entries"))
 		return
 	}
-	task, err := h.store.GetOwnedRunningTask(c.Request.Context(), taskID, w.ID)
+	task, err := h.store.GetOwnedRunningTask(c.Request.Context(), taskID, w.ID, body.Attempt)
 	if errors.Is(err, ErrTaskStolen) {
 		httpx.Abort(c, errs.Conflict("TASK_STOLEN", "worker no longer holds active lease for task"))
 		return
@@ -230,14 +252,10 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 		return
 	}
 
-	prefix := transcode.RenditionPrefix(task.AssetID.String(), task.PipelineVersion, task.RungName)
-	if task.Type == TaskPoster {
-		prefix = path.Join("renditions", task.AssetID.String(), "v"+itoa(task.PipelineVersion))
-	}
-
+	prefix := outputPrefix(task)
 	urls := make(map[string]string, len(body.Files))
 	for _, f := range body.Files {
-		if !safeFilenamePattern.MatchString(f) || strings.Contains(f, "..") {
+		if !(task.Type == TaskPoster && f == "poster.webp" || task.Type == TaskEncodeRung && (f == "index.m3u8" || segmentName.MatchString(f))) {
 			httpx.Abort(c, errs.Invalid("INVALID_FILENAME", "unsafe filename %q", f))
 			return
 		}
@@ -267,13 +285,14 @@ func (h *Handler) HeartbeatTask(c *gin.Context) {
 		return
 	}
 	var body struct {
+		Attempt  int     `json:"attempt" binding:"required,min=1"`
 		Progress float64 `json:"progress"`
 		Speed    float64 `json:"speed"`
 	}
 	if !httpx.BindJSON(c, &body) {
 		return
 	}
-	alive, err := h.store.HeartbeatTask(c.Request.Context(), taskID, w.ID, h.leaseTTL, body.Progress, body.Speed)
+	alive, err := h.store.HeartbeatTask(c.Request.Context(), taskID, w.ID, body.Attempt, h.leaseTTL, body.Progress, body.Speed)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -298,10 +317,30 @@ func (h *Handler) CompleteTask(c *gin.Context) {
 		return
 	}
 	var body struct {
-		Result []byte `json:"result"`
+		Attempt int             `json:"attempt" binding:"required,min=1"`
+		Result  json.RawMessage `json:"result"`
 	}
-	_ = c.ShouldBindJSON(&body)
-	readyToAssemble, err := h.store.CompleteTask(c.Request.Context(), taskID, w.ID, body.Result)
+	if !httpx.BindJSON(c, &body) {
+		return
+	}
+	t, err := h.store.GetOwnedRunningTask(c.Request.Context(), taskID, w.ID, body.Attempt)
+	if errors.Is(err, ErrTaskStolen) {
+		httpx.Abort(c, errs.Conflict("TASK_STOLEN", "task lease expired"))
+		return
+	}
+	if err != nil {
+		_ = c.Error(err)
+		return
+	}
+	if err = verifyOutput(c.Request.Context(), h.presigner, t); err != nil {
+		httpx.Abort(c, errs.Conflict("OUTPUT_INCOMPLETE", "task output missing or invalid"))
+		return
+	}
+	readyToAssemble, err := h.store.CompleteTask(c.Request.Context(), taskID, w.ID, body.Attempt, body.Result)
+	if errors.Is(err, ErrRejected) {
+		httpx.OK(c, gin.H{"status": "rejected"})
+		return
+	}
 	if errors.Is(err, ErrTaskStolen) {
 		httpx.Abort(c, errs.Conflict("TASK_STOLEN", "worker no longer holds active lease for task"))
 		return
@@ -326,13 +365,14 @@ func (h *Handler) FailTask(c *gin.Context) {
 		return
 	}
 	var body struct {
+		Attempt   int    `json:"attempt" binding:"required,min=1"`
 		Reason    string `json:"reason"`
 		Retryable bool   `json:"retryable"`
 	}
 	if !httpx.BindJSON(c, &body) {
 		return
 	}
-	err = h.store.FailTask(c.Request.Context(), taskID, w.ID, body.Reason, body.Retryable)
+	err = h.store.FailTask(c.Request.Context(), taskID, w.ID, body.Attempt, body.Reason, body.Retryable)
 	if errors.Is(err, ErrTaskStolen) {
 		httpx.Abort(c, errs.Conflict("TASK_STOLEN", "worker no longer holds active lease for task"))
 		return
@@ -360,18 +400,4 @@ func (h *Handler) requireMatchingWorker(c *gin.Context) (*Worker, bool) {
 		return nil, false
 	}
 	return w, true
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
-	}
-	return string(buf[i:])
 }

@@ -43,8 +43,18 @@ test:           ## unit tests, no docker (no race detector - see test-race)
 test-race:      ## unit tests WITH the race detector, via docker
 	docker run --rm -v "$(CURDIR):/src" -w /src golang:1.26 go test ./... -short -race -count=1
 
-test-int:       ## integration tests, needs docker
-	go test ./... -tags=integration
+test-int:       ## requires migrated test PostgreSQL and nats-server on PATH
+	go test -tags=integration -count=1 ./...
+
+.PHONY: bench-pipeline bench-recovery bench-dispatch
+bench-pipeline: ## six four-video bursts at each of 1, 2 and 4 agents
+	go test -tags=integration -run='^$$' -bench='^BenchmarkPipeline$$' -benchtime=1x -count=6 -timeout=10m -v ./cmd/agent
+
+bench-recovery: ## abandon one rendition and wait for real lease expiry
+	go test -tags=integration -run='^$$' -bench='^BenchmarkRecovery$$' -benchtime=1x -count=1 -timeout=4m -v ./cmd/agent
+
+bench-dispatch: ## two agents with a 250 ms dispatcher interval
+	go test -tags=integration -run='^$$' -bench='^BenchmarkFastDispatch$$' -benchtime=1x -count=6 -timeout=10m -v ./cmd/agent
 
 lint:           ## golangci-lint
 	golangci-lint run

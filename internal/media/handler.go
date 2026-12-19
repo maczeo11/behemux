@@ -36,30 +36,28 @@ var allowedPurposes = map[transcode.Purpose]bool{
 
 // UploadStoreInterface captures the persistence methods required by Handler.
 type UploadStoreInterface interface {
-	CreateAsset(ctx context.Context, ownerID uuid.UUID, purpose transcode.Purpose, contentType string) (*Asset, error)
+	CreateAsset(ctx context.Context, ownerID uuid.UUID, orgID *uuid.UUID, purpose transcode.Purpose, contentType string) (*Asset, error)
 	PresignPut(ctx context.Context, key string, ttl time.Duration) (string, error)
 	Get(ctx context.Context, id uuid.UUID) (*Asset, error)
 	MarkUploaded(ctx context.Context, assetID uuid.UUID) error
 }
 
-// JobRepoInterface captures the job enqueueing method required by Handler.
-type JobRepoInterface interface {
-	Enqueue(ctx context.Context, assetID uuid.UUID, pipelineVersion int) (uuid.UUID, error)
-}
-
 // Handler exposes the upload flow over HTTP.
 type Handler struct {
-	store   UploadStoreInterface
-	jobRepo JobRepoInterface
-	ttl     time.Duration
+	store UploadStoreInterface
+	ttl   time.Duration
 }
 
-func NewHandler(store UploadStoreInterface, jobRepo JobRepoInterface) *Handler {
-	return &Handler{store: store, jobRepo: jobRepo, ttl: 15 * time.Minute}
+func NewHandler(store UploadStoreInterface) *Handler {
+	return &Handler{store: store, ttl: 15 * time.Minute}
 }
 
 // Presign handles POST /uploads.
 func (h *Handler) Presign(c *gin.Context) {
+	if !httpx.HasScope(c, "ingest") {
+		httpx.Abort(c, errs.Forbidden("FORBIDDEN", "ingest scope required"))
+		return
+	}
 	var body struct {
 		OwnerID     uuid.UUID `json:"owner_id"`
 		Purpose     string    `json:"purpose"`
@@ -109,7 +107,11 @@ func (h *Handler) Presign(c *gin.Context) {
 		return
 	}
 
-	asset, err := h.store.CreateAsset(c.Request.Context(), body.OwnerID, purpose, cleanContentType)
+	var org *uuid.UUID
+	if id, ok := httpx.OrgID(c); ok {
+		org = &id
+	}
+	asset, err := h.store.CreateAsset(c.Request.Context(), body.OwnerID, org, purpose, cleanContentType)
 	if err != nil {
 		_ = c.Error(err)
 		return
@@ -127,6 +129,10 @@ func (h *Handler) Presign(c *gin.Context) {
 
 // Complete handles POST /uploads/:id/complete.
 func (h *Handler) Complete(c *gin.Context) {
+	if !httpx.HasScope(c, "ingest") {
+		httpx.Abort(c, errs.Forbidden("FORBIDDEN", "ingest scope required"))
+		return
+	}
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		httpx.Abort(c, errs.Invalid("INVALID_ID", "asset id is not a uuid"))
@@ -149,7 +155,8 @@ func (h *Handler) Complete(c *gin.Context) {
 		return
 	}
 
-	if asset.OwnerID != callerID {
+	org, scoped := httpx.OrgID(c)
+	if asset.OwnerID != callerID || scoped && (asset.OrgID == nil || *asset.OrgID != org) {
 		httpx.Abort(c, errs.Forbidden("FORBIDDEN", "only the asset owner can complete upload"))
 		return
 	}
@@ -164,13 +171,6 @@ func (h *Handler) Complete(c *gin.Context) {
 			httpx.Abort(c, appErr)
 			return
 		}
-		_ = c.Error(err)
-		return
-	}
-	// The transcode job is created via the outbox->Kafka consumer in normal
-	// operation; enqueue directly here as well (idempotent on asset_id + version)
-	// so single-node setups without Kafka still schedule work.
-	if _, err := h.jobRepo.Enqueue(c.Request.Context(), id, 1); err != nil {
 		_ = c.Error(err)
 		return
 	}

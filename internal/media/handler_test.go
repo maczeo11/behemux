@@ -58,7 +58,7 @@ func TestUploadConstantsAndMIMETypes(t *testing.T) {
 }
 
 func TestPresign_Unauthenticated(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	r := gin.New()
 	r.POST("/uploads", h.Presign)
 
@@ -78,7 +78,7 @@ func TestPresign_Unauthenticated(t *testing.T) {
 }
 
 func TestPresign_DisallowedMIME(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	callerID := uuid.New()
 
 	r := gin.New()
@@ -104,7 +104,7 @@ func TestPresign_DisallowedMIME(t *testing.T) {
 }
 
 func TestPresign_ExceedsSizeCap(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	callerID := uuid.New()
 
 	r := gin.New()
@@ -132,7 +132,7 @@ func TestPresign_ExceedsSizeCap(t *testing.T) {
 }
 
 func TestPresign_OwnerMismatch(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	callerID := uuid.New()
 	otherID := uuid.New()
 
@@ -159,7 +159,7 @@ func TestPresign_OwnerMismatch(t *testing.T) {
 }
 
 func TestComplete_Unauthenticated(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	r := gin.New()
 	r.POST("/uploads/:id/complete", h.Complete)
 
@@ -173,7 +173,7 @@ func TestComplete_Unauthenticated(t *testing.T) {
 }
 
 func TestComplete_InvalidID(t *testing.T) {
-	h := NewHandler(nil, nil)
+	h := NewHandler(nil)
 	r := gin.New()
 	r.POST("/uploads/:id/complete", h.Complete)
 
@@ -197,7 +197,7 @@ func newFakeMediaStore() *fakeMediaStore {
 	}
 }
 
-func (f *fakeMediaStore) CreateAsset(_ context.Context, ownerID uuid.UUID, purpose transcode.Purpose, contentType string) (*Asset, error) {
+func (f *fakeMediaStore) CreateAsset(_ context.Context, ownerID uuid.UUID, _ *uuid.UUID, purpose transcode.Purpose, contentType string) (*Asset, error) {
 	id := uuid.New()
 	a := &Asset{
 		ID:          id,
@@ -235,19 +235,10 @@ func (f *fakeMediaStore) MarkUploaded(_ context.Context, assetID uuid.UUID) erro
 	return nil
 }
 
-type fakeJobRepo struct {
-	enqueued []uuid.UUID
-}
-
-func (f *fakeJobRepo) Enqueue(_ context.Context, assetID uuid.UUID, _ int) (uuid.UUID, error) {
-	f.enqueued = append(f.enqueued, assetID)
-	return uuid.New(), nil
-}
-
 func TestPresign_MIMENormalization(t *testing.T) {
 	store := newFakeMediaStore()
-	repo := &fakeJobRepo{}
-	h := NewHandler(store, repo)
+
+	h := NewHandler(store)
 	callerID := uuid.New()
 
 	r := gin.New()
@@ -289,7 +280,7 @@ func TestPresign_PurposeValidation(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newFakeMediaStore()
-			h := NewHandler(store, &fakeJobRepo{})
+			h := NewHandler(store)
 			r := gin.New()
 			r.POST("/uploads", func(c *gin.Context) {
 				httpx.SetCallerID(c, callerID)
@@ -315,8 +306,8 @@ func TestPresign_PurposeValidation(t *testing.T) {
 
 func TestPresign_NegativeOrZeroSize(t *testing.T) {
 	store := newFakeMediaStore()
-	repo := &fakeJobRepo{}
-	h := NewHandler(store, repo)
+
+	h := NewHandler(store)
 	callerID := uuid.New()
 
 	r := gin.New()
@@ -346,13 +337,13 @@ func TestPresign_NegativeOrZeroSize(t *testing.T) {
 
 func TestComplete_OwnershipCheck(t *testing.T) {
 	store := newFakeMediaStore()
-	repo := &fakeJobRepo{}
-	h := NewHandler(store, repo)
+
+	h := NewHandler(store)
 
 	creatorID := uuid.New()
 	attackerID := uuid.New()
 
-	asset, _ := store.CreateAsset(context.Background(), creatorID, transcode.PurposeVOD, "video/mp4")
+	asset, _ := store.CreateAsset(context.Background(), creatorID, nil, transcode.PurposeVOD, "video/mp4")
 
 	r := gin.New()
 	r.POST("/uploads/:id/complete", func(c *gin.Context) {
@@ -389,13 +380,13 @@ func TestComplete_OwnershipCheck(t *testing.T) {
 	if w3.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for owner, got %d: %s", w3.Code, w3.Body.String())
 	}
-	if len(repo.enqueued) != 1 || repo.enqueued[0] != asset.ID {
-		t.Errorf("expected asset to be enqueued for transcoding, got %v", repo.enqueued)
+	if asset.Status != "UPLOADED" {
+		t.Error("upload completion was not persisted")
 	}
 
 	// 4. Object exceeded size cap when uploaded
 	store.failMarkUpload = errs.Invalid("FILE_TOO_LARGE", "uploaded object size exceeds maximum 500MB")
-	asset2, _ := store.CreateAsset(context.Background(), creatorID, transcode.PurposeVOD, "video/mp4")
+	asset2, _ := store.CreateAsset(context.Background(), creatorID, nil, transcode.PurposeVOD, "video/mp4")
 	req4 := httptest.NewRequest("POST", "/uploads/"+asset2.ID.String()+"/complete", nil)
 	w4 := httptest.NewRecorder()
 	r.ServeHTTP(w4, req4)

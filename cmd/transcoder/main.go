@@ -7,19 +7,18 @@ package main
 
 import (
 	"context"
-	"log/slog"
 	"os"
 	"os/signal"
 	"sync"
 	"syscall"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/maczeo11/behemux/internal/media"
 	"github.com/maczeo11/behemux/internal/media/transcode"
 	"github.com/maczeo11/behemux/internal/platform/config"
+	"github.com/maczeo11/behemux/internal/platform/events"
 	"github.com/maczeo11/behemux/internal/platform/logger"
 	"github.com/maczeo11/behemux/internal/platform/objectstore"
 	"github.com/maczeo11/behemux/internal/platform/postgres"
@@ -69,35 +68,15 @@ func main() {
 	// the worker then claims from Postgres. If NATS is down the worker still
 	// drains jobs already in the queue.
 	var wg sync.WaitGroup
-	if nc, nerr := nats.Connect(cfg.NATS.URL); nerr == nil {
-		defer nc.Close()
-		if js, jerr := jetstream.New(nc); jerr == nil {
-			if _, serr := js.CreateOrUpdateStream(connectCtx, jetstream.StreamConfig{
-				Name:     cfg.NATS.Stream,
-				Subjects: []string{"behemux.events.>"},
-			}); serr == nil {
-				if cons, cerr := js.CreateOrUpdateConsumer(connectCtx, cfg.NATS.Stream, jetstream.ConsumerConfig{
-					Durable:       "behemux-transcoder",
-					AckPolicy:     jetstream.AckExplicitPolicy,
-					FilterSubject: "behemux.events.media.uploaded",
-				}); cerr == nil {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						c := media.NewConsumer(cons, jobRepo, log)
-						if err := c.Run(ctx); err != nil {
-							log.Warn("consumer stopped", "error", err)
-						}
-					}()
-				}
-			}
-		}
-	}
-
+	wg.Go(func() {
+		events.Run(ctx, cfg.NATS.URL, log, func(ctx context.Context, js jetstream.JetStream) error {
+			return media.RunUploads(ctx, js, cfg.NATS.Stream, jobRepo, log)
+		})
+	})
 	if err := worker.Run(ctx); err != nil {
 		log.Error("worker stopped with error", "error", err)
 		os.Exit(1)
 	}
+	stop()
 	wg.Wait()
-	slog.SetDefault(log)
 }

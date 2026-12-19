@@ -9,80 +9,98 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go/jetstream"
+
+	"github.com/maczeo11/behemux/internal/platform/events"
 )
 
-// Consumer turns NATS JetStream media.uploaded events into transcode jobs.
-type Consumer struct {
-	cons    jetstream.Consumer
-	jobRepo *JobRepo
-	log     *slog.Logger
-}
-
-// NewConsumer builds a JetStream event consumer.
-func NewConsumer(cons jetstream.Consumer, jobRepo *JobRepo, log *slog.Logger) *Consumer {
-	return &Consumer{cons: cons, jobRepo: jobRepo, log: log}
-}
-
-type event struct {
-	EventID   string          `json:"event_id"`
-	EventType string          `json:"event_type"`
-	Payload   json.RawMessage `json:"payload"`
-}
-
-// Run consumes until ctx is cancelled.
-func (c *Consumer) Run(ctx context.Context) error {
-	c.log.Info("jetstream consumer started")
-	iter, err := c.cons.Messages()
+// RunUploads binds the shared durable consumer independently of the FFmpeg pool.
+func RunUploads(ctx context.Context, js jetstream.JetStream, stream string, repo *JobRepo, log *slog.Logger) error {
+	setup, cancel := context.WithTimeout(ctx, 10*time.Second)
+	cons, err := js.CreateOrUpdateConsumer(setup, stream, jetstream.ConsumerConfig{
+		Durable: "behemux-transcoder", FilterSubject: events.Prefix + ".media.uploaded",
+		AckPolicy: jetstream.AckExplicitPolicy, AckWait: 30 * time.Second, MaxDeliver: -1,
+	})
+	cancel()
 	if err != nil {
 		return err
 	}
-	go func() {
-		<-ctx.Done()
-		iter.Stop()
-	}()
-
-	for {
+	iter, err := cons.Messages(jetstream.PullMaxMessages(1))
+	if err != nil {
+		return err
+	}
+	defer iter.Stop()
+	stop := context.AfterFunc(ctx, iter.Stop)
+	defer stop()
+	log.Info("upload consumer ready", "stream", stream)
+	for ctx.Err() == nil {
 		msg, err := iter.Next()
 		if err != nil {
-			if errors.Is(err, jetstream.ErrMsgIteratorClosed) || ctx.Err() != nil {
-				return nil
-			}
-			c.log.Error("jetstream next failed", "error", err)
-			continue
+			return err
 		}
-		var evt event
-		if err := json.Unmarshal(msg.Data(), &evt); err != nil {
-			c.log.Warn("bad event payload", "error", err)
-			_ = msg.Term()
-			continue
-		}
-		if evt.EventType == "media.uploaded" {
-			c.handleUploaded(ctx, evt)
-		}
-		if err := msg.Ack(); err != nil {
-			c.log.Warn("ack failed", "error", err)
+		if err := handleUpload(ctx, msg, repo, log); err != nil {
+			return err
 		}
 	}
+	return ctx.Err()
 }
 
-func (c *Consumer) handleUploaded(ctx context.Context, evt event) {
-	var p struct {
-		AssetID string `json:"asset_id"`
+type uploadSink interface {
+	Enqueue(context.Context, uuid.UUID, int) (uuid.UUID, error)
+	Quarantine(context.Context, string, uint64, string, []byte, string) error
+}
+
+func parseUpload(data []byte) (uuid.UUID, error) {
+	var e struct {
+		EventType string `json:"event_type"`
+		Payload   struct {
+			AssetID uuid.UUID `json:"asset_id"`
+		} `json:"payload"`
 	}
-	if err := json.Unmarshal(evt.Payload, &p); err != nil || p.AssetID == "" {
-		c.log.Warn("media.uploaded missing asset_id", "event_id", evt.EventID)
-		return
+	if err := json.Unmarshal(data, &e); err != nil || e.EventType != "media.uploaded" || e.Payload.AssetID == uuid.Nil {
+		return uuid.Nil, errors.New("invalid media.uploaded envelope")
 	}
-	assetID, err := uuid.Parse(p.AssetID)
+	return e.Payload.AssetID, nil
+}
+
+func handleUpload(ctx context.Context, msg jetstream.Msg, repo uploadSink, log *slog.Logger) error {
+	meta, err := msg.Metadata()
 	if err != nil {
-		c.log.Warn("media.uploaded bad asset_id", "event_id", evt.EventID, "asset_id", p.AssetID)
-		return
+		return err
 	}
-	qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	asset, invalid := parseUpload(msg.Data())
+	if invalid == nil {
+		query, cancel := context.WithTimeout(ctx, 10*time.Second)
+		_, err = repo.Enqueue(query, asset, 1)
+		cancel()
+		if err == nil {
+			return msg.Ack()
+		}
+		log.Warn("enqueue failed", "asset_id", asset, "delivery", meta.NumDelivered, "error", err)
+		if meta.NumDelivered < 10 {
+			return msg.NakWithDelay(retryDelay(meta.NumDelivered))
+		}
+	}
+	// Never terminate delivery until the original bytes are safely recorded.
+	reason := "enqueue failed after repeated deliveries"
+	if invalid != nil {
+		reason = invalid.Error()
+	}
+	query, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if _, err := c.jobRepo.Enqueue(qCtx, assetID, 1); err != nil {
-		c.log.Error("enqueue failed", "asset_id", assetID, "error", err)
-		return
+	if err := repo.Quarantine(query, meta.Stream, meta.Sequence.Stream, msg.Subject(), msg.Data(), reason); err != nil {
+		log.Error("quarantine unavailable", "error", err)
+		return msg.NakWithDelay(retryDelay(meta.NumDelivered))
 	}
-	c.log.Info("enqueued transcode job", "asset_id", assetID)
+	log.Error("upload event quarantined", "stream", meta.Stream, "sequence", meta.Sequence.Stream, "reason", reason)
+	return msg.Term()
+}
+
+func retryDelay(delivery uint64) time.Duration {
+	return min(time.Minute, time.Second<<min(max(delivery, 1)-1, 6))
+}
+
+func (r *JobRepo) Quarantine(ctx context.Context, stream string, seq uint64, subject string, data []byte, reason string) error {
+	_, err := r.pool.Exec(ctx, `INSERT INTO event_quarantine(stream,sequence,subject,payload,reason)
+ VALUES($1,$2,$3,$4,$5) ON CONFLICT(stream,sequence) DO NOTHING`, stream, seq, subject, data, reason)
+	return err
 }

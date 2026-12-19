@@ -8,15 +8,19 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/maczeo11/behemux/internal/media"
+	"github.com/maczeo11/behemux/internal/observability"
 	"github.com/maczeo11/behemux/internal/platform/config"
+	"github.com/maczeo11/behemux/internal/platform/events"
 	"github.com/maczeo11/behemux/internal/platform/httpx"
 	"github.com/maczeo11/behemux/internal/platform/logger"
 	"github.com/maczeo11/behemux/internal/platform/objectstore"
@@ -67,6 +71,7 @@ func main() {
 
 	r.Use(cors.New(corsConfig(cfg.Auth.AllowDevIdentityHeader, cfg.Auth.AllowedOrigins)))
 	r.Use(httpx.Middleware(log))
+	observability.Register(r, pg, cfg.MetricsToken, log)
 
 	// liveness — no deps, just proves the process is up
 	r.GET("/health/live", func(c *gin.Context) {
@@ -106,6 +111,20 @@ func main() {
 	uploadStore := media.NewUploadStore(pg, objStore)
 	tenancyStore := tenancy.NewStore(pg)
 	schedRepo := scheduler.NewRepo(pg)
+	if cfg.Transcode.Mode == "direct" {
+		uploadStore.UseDirect()
+	}
+	notifications := scheduler.NewNotifications()
+	schedH := scheduler.NewHandler(schedRepo, objStore)
+	schedH.Notifications = notifications
+	var background sync.WaitGroup
+	background.Go(func() {
+		events.Run(ctx, cfg.NATS.URL, log, func(ctx context.Context, js jetstream.JetStream) error {
+			return notifications.Listen(ctx, js, cfg.NATS.Stream, log)
+		})
+	})
+	background.Go(func() { schedRepo.RunMaintenance(ctx, notifications, objStore, log) })
+	defer background.Wait()
 
 	if cfg.Auth.AllowDevIdentityHeader {
 		log.Warn("X-User-ID identity header accepted: development only")
@@ -130,24 +149,24 @@ func main() {
 		api.GET("/orgs/:orgID/keys", requireAuth, tenancyH.ListAPIKeys)
 		api.DELETE("/orgs/:orgID/keys/:keyID", requireAuth, tenancyH.RevokeAPIKey)
 
-		mediaH := media.NewHandler(uploadStore, media.NewJobRepo(pg))
+		mediaH := media.NewHandler(uploadStore)
 		api.POST("/uploads", requireAuth, mediaH.Presign)
 		api.POST("/uploads/:id/complete", requireAuth, mediaH.Complete)
 
 		// Auth-gated HLS playback: the bucket stays private, the API serves
 		// only playlists, and every segment URL is short-lived.
 		playbackH := media.NewPlaybackHandler(uploadStore)
+		api.GET("/videos/:id", requireAuth, playbackH.Status)
 		api.GET("/videos/:id/master.m3u8", requireAuth, playbackH.Master)
 		api.GET("/videos/:id/variants/:rung/index.m3u8", requireAuth, playbackH.Variant)
 
-		schedH := scheduler.NewHandler(schedRepo, objStore)
 		api.POST("/workers/register", requireAuth, schedH.Register)
 	}
 
 	workerAPI := r.Group("/api/v1")
 	workerAPI.Use(scheduler.WorkerAuthMiddleware(schedRepo))
 	{
-		schedH := scheduler.NewHandler(schedRepo, objStore)
+
 		workerAPI.POST("/workers/:id/heartbeat", schedH.Heartbeat)
 		workerAPI.POST("/workers/:id/claim", schedH.Claim)
 		workerAPI.POST("/tasks/:id/presign-upload", schedH.PresignUpload)
@@ -159,6 +178,7 @@ func main() {
 	srv := &http.Server{
 		Addr:              net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
 		Handler:           r,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,

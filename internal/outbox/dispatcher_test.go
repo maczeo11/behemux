@@ -3,7 +3,10 @@ package outbox
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,7 +34,7 @@ func (f *fakeStore) Claim(_ context.Context, n int) ([]Row, error) {
 	return out, nil
 }
 
-func (f *fakeStore) MarkPublished(_ context.Context, id int64) error {
+func (f *fakeStore) MarkPublished(_ context.Context, id int64, _ string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.done[id] = true
@@ -75,6 +78,7 @@ func TestDispatcher_PublishThenMark(t *testing.T) {
 	if len(pub.msgs) != 2 {
 		t.Fatalf("published %d messages, want 2", len(pub.msgs))
 	}
+	slices.SortFunc(pub.msgs, func(a, b publishedMsg) int { return strings.Compare(a.eventID, b.eventID) })
 	if pub.msgs[0].subject != "behemux.events.media.uploaded" || pub.msgs[1].subject != "behemux.events.media.transcode.completed" {
 		t.Errorf("unexpected subjects: %+v", pub.msgs)
 	}
@@ -97,5 +101,30 @@ func TestDispatcher_DoesNotRepublish(t *testing.T) {
 
 	if len(pub.msgs) != 1 {
 		t.Errorf("published %d messages over two ticks, want 1", len(pub.msgs))
+	}
+}
+
+type unavailablePublisher struct{}
+
+func (unavailablePublisher) Publish(context.Context, string, string, []byte) error {
+	return errors.New("no publish confirmation")
+}
+
+func TestDispatcherRequiresConfirmation(t *testing.T) {
+	store := &fakeStore{rows: []Row{{ID: 1, Payload: json.RawMessage("{}")}}, done: map[int64]bool{}}
+	d := New(store, unavailablePublisher{}, "events", 1, time.Hour, slog.Default())
+	if err := d.tick(t.Context()); err == nil || len(store.marks) > 0 {
+		t.Fatalf("failed publish: error=%v marked=%v, want error and no marks", err, store.marks)
+	}
+}
+
+func TestDispatcherDrainsBacklog(t *testing.T) {
+	store := &fakeStore{done: map[int64]bool{}}
+	for i := range 25 {
+		store.rows = append(store.rows, Row{ID: int64(i), Payload: json.RawMessage("{}")})
+	}
+	d := New(store, &fakePublisher{}, "events", 10, time.Hour, slog.Default())
+	if err := d.tick(t.Context()); err != nil || len(store.marks) != 25 {
+		t.Fatalf("one drain: marked=%d err=%v, want 25 and nil", len(store.marks), err)
 	}
 }

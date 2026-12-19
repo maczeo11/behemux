@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -101,22 +102,22 @@ func (f *fakeStore) HeartbeatWorker(_ context.Context, _ uuid.UUID, _ int, _ int
 func (f *fakeStore) ClaimTask(_ context.Context, _ *Worker, _ time.Duration) (*Task, error) {
 	return f.task, nil
 }
-func (f *fakeStore) HeartbeatTask(_ context.Context, _, _ uuid.UUID, _ time.Duration, _, _ float64) (bool, error) {
+func (f *fakeStore) HeartbeatTask(_ context.Context, _, _ uuid.UUID, _ int, _ time.Duration, _, _ float64) (bool, error) {
 	return !f.stolen, nil
 }
-func (f *fakeStore) GetOwnedRunningTask(_ context.Context, _, _ uuid.UUID) (*Task, error) {
+func (f *fakeStore) GetOwnedRunningTask(_ context.Context, _, _ uuid.UUID, _ int) (*Task, error) {
 	if f.stolen {
 		return nil, ErrTaskStolen
 	}
 	return f.task, nil
 }
-func (f *fakeStore) CompleteTask(_ context.Context, _, _ uuid.UUID, _ []byte) (bool, error) {
+func (f *fakeStore) CompleteTask(_ context.Context, _, _ uuid.UUID, _ int, _ []byte) (bool, error) {
 	if f.stolen {
 		return false, ErrTaskStolen
 	}
 	return true, nil
 }
-func (f *fakeStore) FailTask(_ context.Context, _, _ uuid.UUID, _ string, _ bool) error {
+func (f *fakeStore) FailTask(_ context.Context, _, _ uuid.UUID, _ int, _ string, _ bool) error {
 	if f.stolen {
 		return ErrTaskStolen
 	}
@@ -124,6 +125,11 @@ func (f *fakeStore) FailTask(_ context.Context, _, _ uuid.UUID, _ string, _ bool
 }
 
 type fakePresigner struct{}
+
+func (fakePresigner) Get(context.Context, string) (io.ReadCloser, error) { return nil, ErrTaskStolen }
+func (fakePresigner) Stat(context.Context, string) (int64, string, error) {
+	return 0, "", ErrTaskStolen
+}
 
 func (fakePresigner) PresignedGetPublic(_ context.Context, key string, _ time.Duration) (string, error) {
 	return "https://s3.test/" + key, nil
@@ -155,7 +161,7 @@ func TestHandler_RegisterAndPresignUploadSafety(t *testing.T) {
 	}
 
 	// 2. Reject path traversal filename
-	badFiles, _ := json.Marshal(map[string]any{"files": []string{"../evil.ts"}})
+	badFiles, _ := json.Marshal(map[string]any{"attempt": 1, "files": []string{"../evil.ts"}})
 	w2 := httptest.NewRecorder()
 	req2 := httptest.NewRequest("POST", "/tasks/"+tID.String()+"/presign-upload", bytes.NewReader(badFiles))
 	req2.Header.Set("Content-Type", "application/json")
@@ -165,7 +171,7 @@ func TestHandler_RegisterAndPresignUploadSafety(t *testing.T) {
 	}
 
 	// 3. Valid segment upload URLs
-	goodFiles, _ := json.Marshal(map[string]any{"files": []string{"index.m3u8", "seg_00000.ts"}})
+	goodFiles, _ := json.Marshal(map[string]any{"attempt": 1, "files": []string{"index.m3u8", "seg_00000.ts"}})
 	w3 := httptest.NewRecorder()
 	req3 := httptest.NewRequest("POST", "/tasks/"+tID.String()+"/presign-upload", bytes.NewReader(goodFiles))
 	req3.Header.Set("Content-Type", "application/json")

@@ -16,7 +16,7 @@ Worker gateway routes (`/workers/:id/*`, `/tasks/:id/*`) require a **Worker Toke
 - **Generation (`internal/tenancy/model.go`):** `24` random bytes (`192` bits) from `crypto/rand`, hex-encoded (`48` chars) and prefixed with `bm_live_` (org API keys) or `bm_wrk_` (worker tokens). A short `key_prefix` is kept for display/logs.
 - **Storage (`api_keys`):** Plaintext is returned once at creation. Postgres stores only the `SHA-256` hex digest in `key_hash` (`UNIQUE`), plus `scopes`, `org_id`, `revoked_at`, and `last_used_at`. Fast SHA-256 is appropriate because keys are high-entropy random tokens (unlike human passwords) and allows a single indexed lookup.
 - **Verification:** Middleware hashes the bearer token with `SHA-256` and matches `WHERE key_hash = $1 AND revoked_at IS NULL`, updating `last_used_at` and attaching `org_id` + `scopes`.
-- **Known follow-ups:** `worker` scope is enforced on `/workers/register`; `ingest`/`playback` checks on `/uploads` and `/videos`, `admin` scope (or JWT-only) enforcement on `/orgs` and `/orgs/:orgID/keys*` (currently `caller = *k.CreatedBy` lets any `OWNER`/`ADMIN`-created key pass `requireAdmin`), optional `expires_at` TTLs, and throttling `last_used_at` updates under high QPS are tracked in Milestone 1.
+- Uploads require `ingest`, worker registration requires `worker`, and video status and playlists require `playback` for API keys. Admin-key restrictions on organization management remain a separate follow-up.
 
 Error responses use a uniform JSON envelope:
 ```json
@@ -94,7 +94,7 @@ sequenceDiagram
     participant DB as PostgreSQL
     participant D as cmd/dispatcher
     participant N as NATS JetStream
-    participant T as cmd/transcoder
+    participant T as cmd/agent
 
     C->>A: POST /api/v1/uploads
     A->>DB: Insert asset (PENDING_UPLOAD)
@@ -102,14 +102,18 @@ sequenceDiagram
     C->>S3: PUT source video (presigned URL)
     C->>A: POST /api/v1/uploads/:id/complete
     A->>S3: Stat object (<= 500 MB)
-    A->>DB: Mark UPLOADED + insert outbox & job
+    A->>DB: Commit PROBING, job, probe task and outbox
     A-->>C: 200 { status: "queued" }
 
     D->>DB: Poll outbox (SKIP LOCKED)
-    D->>N: Publish behemux.events.media.uploaded (MsgID)
-    N->>T: Deliver to durable consumer
-    T->>S3: Download source, upload HLS rungs + master.m3u8
-    T->>DB: Mark asset READY
+    D->>N: Publish behemux.events.task.available
+    N->>A: Wake a waiting agent
+    T->>A: Claim work, renew lease and report probe
+    A->>DB: Queue renditions and poster
+    T->>S3: Read input and upload attempt outputs
+    T->>A: Complete with attempt number
+    A->>S3: Verify outputs and publish master
+    A->>DB: Commit READY
 
     C->>A: GET /api/v1/videos/:id/master.m3u8
     A-->>C: master.m3u8 (no-store)
@@ -141,10 +145,14 @@ Response (`201`):
 ```
 
 ### `POST /api/v1/uploads/:id/complete` *(Asset owner)*
-Verifies the object exists in S3 (`<= 500 MB`), marks the asset `UPLOADED`, writes a `media.uploaded` outbox event (forwarded to NATS JetStream `behemux.events.media.uploaded` by `cmd/dispatcher`), and enqueues a transcode job.
+Checks the object's size and creates a job once. Agent mode starts with a PROBE task. Repeating completion cannot move a READY asset back to PROBING.
+
+### `GET /api/v1/videos/:id`
+
+Returns `asset_id`, `status`, and `progress` from 0 to 1. A READY video includes `master_url`. Progress advances by completed tasks. Invalid probes end in REJECTED and exhausted required work ends in FAILED. Organization API keys can access their own organization's assets. Personal tokens must belong to the owner.
 
 ### `GET /api/v1/videos/:id/master.m3u8` *(Auth required)*
-Returns the rewritten HLS master playlist (`Cache-Control: no-store`) pointing variants to `variants/<rung>/index.m3u8`. *(Note: currently checks authentication only; org/owner authorization is tracked in the next milestone.)*
+Returns the rewritten HLS master playlist (`Cache-Control: no-store`) pointing variants to `variants/<rung>/index.m3u8`.
 
 ### `GET /api/v1/videos/:id/variants/:rung/index.m3u8` *(Auth required)*
 Returns the variant playlist (`Cache-Control: no-store`) with `.ts` segment lines rewritten to 10-minute presigned GET URLs.
@@ -162,8 +170,8 @@ sequenceDiagram
     W->>A: POST /api/v1/workers/register (JWT or worker API key)
     A-->>W: worker_id + bm_wrk_ token
 
-    loop Poll for work
-        W->>A: POST /api/v1/workers/:id/claim (bm_wrk_)
+    loop Long poll for work
+        W->>A: POST /api/v1/workers/:id/claim?wait=1 (bm_wrk_)
         A-->>W: task + presigned input_url + lease_ttl
         W->>S3: GET source (presigned input_url)
         Note over W: Run ffprobe / FFmpeg locally
@@ -206,7 +214,7 @@ Registers a BYO worker node and returns its one-time `bm_wrk_` bearer token.
 Updates `free_ram_mb`, `free_disk_mb`, `active_tasks`, and `status` (`ONLINE` / `DRAINING` / `OFFLINE`).
 
 ### `POST /api/v1/workers/:id/claim` *(Worker token)*
-Claims the next eligible task matching worker RAM, arch, and tenant fairness constraints, returning `task`, a presigned `input_url`, and `lease_ttl`.
+Returns `task`, `input_url` and `lease_ttl` in seconds. Add `?wait=1` to wait up to 20 seconds on an empty queue. An empty result contains `{"task":null}`. Include the integer `task.attempt` as `attempt` in every request below. Expired, replaced or mismatched attempts receive `409 TASK_STOLEN`.
 
 ### `POST /api/v1/tasks/:id/presign-upload` *(Worker token + active task lease)*
 Issues 15-minute presigned PUT URLs for a list of generated output filenames (`index.m3u8`, `seg_00000.ts`, `poster.webp`). Rejects unsafe filenames (`400`) or stolen leases (`409 TASK_STOLEN`).
@@ -215,7 +223,11 @@ Issues 15-minute presigned PUT URLs for a list of generated output filenames (`i
 Extends the task lease and records `progress` (`0..1`) and `speed`. Returns `409 TASK_STOLEN` if the lease was reclaimed.
 
 ### `POST /api/v1/tasks/:id/complete` *(Worker token + active task lease)*
-Marks the task `SUCCEEDED` and returns `ready_to_assemble: true` when all `ENCODE_RUNG` tasks for the parent job have succeeded.
+Send `{"attempt":1,"result":null}` for completed encodes and posters. For probes, replace `null` with the ffprobe JSON object. The API verifies output before success. It returns `409 OUTPUT_INCOMPLETE` for missing files, `status: rejected` for invalid media, or `status: succeeded` with `ready_to_assemble` when finalization is scheduled.
 
 ### `POST /api/v1/tasks/:id/fail` *(Worker token + active task lease)*
-Records task failure (`reason`, `retryable`). Retryable tasks return to `QUEUED`.
+Records task failure (`reason`, `retryable`). Retryable tasks return to `QUEUED` until the attempt limit (four by default).
+
+## Operator metrics
+
+`GET /metrics` is mounted outside `/api/v1` only when the API has a dedicated `METRICS_TOKEN`. Authenticate with `Authorization: Bearer <metrics-token>`. It returns a Prometheus text snapshot of all tenants, HTTP 401 for invalid credentials or HTTP 503 when the database snapshot fails. See [metric definitions and measurement windows](OBSERVABILITY.md).

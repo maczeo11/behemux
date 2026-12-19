@@ -27,6 +27,7 @@ const (
 )
 
 type Worker struct {
+	OwnerID         *uuid.UUID `json:"-"`
 	ID              uuid.UUID  `json:"id"`
 	OrgID           *uuid.UUID `json:"org_id,omitempty"`
 	Name            string     `json:"name"`
@@ -44,6 +45,7 @@ type Worker struct {
 }
 
 type Task struct {
+	DurationSecs    float64    `json:"duration_secs"`
 	ID              uuid.UUID  `json:"id"`
 	JobID           uuid.UUID  `json:"job_id"`
 	AssetID         uuid.UUID  `json:"asset_id"`
@@ -92,7 +94,7 @@ func Eligible(w Worker, t Task) bool {
 	if w.FreeDiskMB < minWorkerScratchDiskMB {
 		return false
 	}
-	if w.OrgID != nil && (t.OrgID == nil || *w.OrgID != *t.OrgID) {
+	if (w.OrgID == nil) != (t.OrgID == nil) || w.OrgID != nil && *w.OrgID != *t.OrgID {
 		return false
 	}
 	if t.Type == TaskEncodeRung && len(w.Encoders) > 0 && !slices.Contains(w.Encoders, "libx264") {

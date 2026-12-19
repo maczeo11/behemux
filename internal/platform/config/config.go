@@ -12,8 +12,10 @@ import (
 )
 
 type Config struct {
-	Env  string `env:"APP_ENV" envDefault:"development"`
-	Port int    `env:"PORT"    envDefault:"8080"`
+	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"2s"`
+	MetricsToken       string        `env:"METRICS_TOKEN"`
+	Env                string        `env:"APP_ENV" envDefault:"development"`
+	Port               int           `env:"PORT"    envDefault:"8080"`
 	// Host is the interface the API listens on. Behind a TLS proxy on the same
 	// machine, set it to 127.0.0.1 so the plain-HTTP port is not reachable
 	// from outside. Empty listens on every interface.
@@ -56,8 +58,11 @@ type Redis struct {
 }
 
 type NATS struct {
-	URL    string `env:"NATS_URL"    envDefault:"nats://localhost:4222"`
-	Stream string `env:"NATS_STREAM" envDefault:"BEHEMUX_EVENTS"`
+	Replicas int           `env:"NATS_REPLICAS" envDefault:"1"`
+	MaxBytes int64         `env:"NATS_MAX_BYTES" envDefault:"10737418240"`
+	MaxAge   time.Duration `env:"NATS_MAX_AGE" envDefault:"168h"`
+	URL      string        `env:"NATS_URL"    envDefault:"nats://localhost:4222"`
+	Stream   string        `env:"NATS_STREAM" envDefault:"BEHEMUX_EVENTS"`
 }
 
 type S3 struct {
@@ -78,6 +83,7 @@ type JWT struct {
 }
 
 type Transcode struct {
+	Mode        string `env:"TRANSCODE_MODE" envDefault:"agent"`
 	Concurrency int    `env:"TRANSCODE_CONCURRENCY" envDefault:"2"`
 	TmpDir      string `env:"TRANSCODE_TMP_DIR"     envDefault:"./tmp/transcode"`
 }
@@ -87,6 +93,15 @@ func (c Config) IsProduction() bool { return c.Env == "production" }
 // Validate checks that required config values make sense.
 func (c Config) Validate() error {
 	var errs []error
+	if c.OutboxPollInterval < 50*time.Millisecond {
+		errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be at least 50ms"))
+	}
+	if c.MetricsToken != "" && (len(c.MetricsToken) < 32 || c.MetricsToken == c.JWT.AccessSecret || c.MetricsToken == c.JWT.RefreshSecret) {
+		errs = append(errs, errors.New("METRICS_TOKEN must be a dedicated secret of at least 32 bytes"))
+	}
+	if c.NATS.Stream != "" && (c.NATS.Replicas < 1 || c.NATS.Replicas > 5 || c.NATS.MaxBytes <= 0 || c.NATS.MaxAge < 2*time.Minute) {
+		errs = append(errs, errors.New("NATS requires 1-5 replicas, positive max bytes and max age >= 2m"))
+	}
 
 	if len(c.JWT.AccessSecret) < 32 {
 		errs = append(errs, errors.New("JWT_ACCESS_SECRET must be at least 32 bytes"))
@@ -97,6 +112,9 @@ func (c Config) Validate() error {
 	// if they match, an access token works as a refresh token
 	if c.JWT.AccessSecret == c.JWT.RefreshSecret {
 		errs = append(errs, errors.New("JWT access and refresh secrets must differ"))
+	}
+	if mode := c.Transcode.Mode; mode != "" && mode != "direct" && mode != "agent" {
+		errs = append(errs, errors.New("TRANSCODE_MODE must be agent or direct"))
 	}
 	if c.Transcode.Concurrency < 1 {
 		errs = append(errs, errors.New("TRANSCODE_CONCURRENCY must be >= 1"))

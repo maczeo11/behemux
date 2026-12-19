@@ -81,6 +81,9 @@ func RewriteVariantPlaylist(playlist []byte, assetID string, pipelineVersion int
 
 	for sc.Scan() {
 		line := sc.Text()
+		if strings.HasPrefix(line, "#") && strings.Contains(strings.ToUpper(line), "URI=") {
+			return nil, fmt.Errorf("unsupported playlist URI directive")
+		}
 		if line == "" || strings.HasPrefix(line, "#") {
 			out.WriteString(line)
 			out.WriteByte('\n')
