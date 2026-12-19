@@ -8,6 +8,8 @@ Self-hosted video processing and ABR transcoding service in Go, built with Postg
 
 [Infrastructure roles, JetStream reliability review and scaling plan](docs/ARCHITECTURE.md)
 
+[Database relationship map and migration walkthrough](docs/DATABASE.md)
+
 [Distributed agent walkthrough and recovery tests](docs/AGENT_PIPELINE.md)
 
 [Pipeline metrics and benchmark guide](docs/OBSERVABILITY.md) · [Interactive benchmark report](docs/benchmarks/pipeline.html)
