@@ -255,7 +255,9 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 	prefix := outputPrefix(task)
 	urls := make(map[string]string, len(body.Files))
 	for _, f := range body.Files {
-		if !(task.Type == TaskPoster && f == "poster.webp" || task.Type == TaskEncodeRung && (f == "index.m3u8" || segmentName.MatchString(f))) {
+		poster := task.Type == TaskPoster && f == "poster.webp"
+		rendition := task.Type == TaskEncodeRung && (f == "index.m3u8" || segmentName.MatchString(f))
+		if !poster && !rendition {
 			httpx.Abort(c, errs.Invalid("INVALID_FILENAME", "unsafe filename %q", f))
 			return
 		}

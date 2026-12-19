@@ -33,9 +33,8 @@ func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
 	if err != nil {
 		return err
 	}
-	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, (1<<20)+1))
-	if err != nil {
+	data, readErr := io.ReadAll(io.LimitReader(rc, (1<<20)+1))
+	if err := errors.Join(readErr, rc.Close()); err != nil {
 		return err
 	}
 	raw := strings.TrimSpace(string(data))
