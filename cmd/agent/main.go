@@ -41,7 +41,6 @@ type agentClient struct {
 	workDir  string
 	active   atomic.Bool
 	idleExit time.Duration
-	workCtx  context.Context
 	draining atomic.Bool
 	progress atomic.Pointer[transcode.Progress]
 }
@@ -99,7 +98,6 @@ func main() {
 
 	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
-	cl.workCtx = work
 	cl.idleExit = *idle
 	var wg sync.WaitGroup
 	wg.Go(func() { cl.heartbeatLoop(work, workerID, caps) })
@@ -115,7 +113,7 @@ func main() {
 		cl.report(work, workerID, caps, "DRAINING")
 		<-work.Done()
 	})
-	cl.pollLoop(ctx, workerID)
+	cl.pollLoop(ctx, work, workerID)
 	cancel()
 	wg.Wait()
 	final, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -177,7 +175,7 @@ func (a *agentClient) report(ctx context.Context, id string, caps hostCaps, stat
 	}
 }
 
-func (a *agentClient) pollLoop(ctx context.Context, workerID string) {
+func (a *agentClient) pollLoop(ctx, taskCtx context.Context, workerID string) {
 	lastWork := time.Now()
 	for ctx.Err() == nil {
 		claimCtx := ctx
@@ -211,10 +209,6 @@ func (a *agentClient) pollLoop(ctx context.Context, workerID string) {
 		}
 		if claim.Task == nil {
 			continue
-		}
-		taskCtx := ctx
-		if a.workCtx != nil {
-			taskCtx = a.workCtx
 		}
 		a.executeTask(taskCtx, claim.Task, claim.InputURL)
 		lastWork = time.Now()

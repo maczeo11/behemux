@@ -21,7 +21,7 @@ func TestIdleExitInterruptsLongPoll(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	a.pollLoop(ctx, "test")
+	a.pollLoop(ctx, ctx, "test")
 	if d := time.Since(start); d < 90*time.Millisecond || d > time.Second {
 		t.Fatalf("idle exit after %v", d)
 	}

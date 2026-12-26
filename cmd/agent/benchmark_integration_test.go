@@ -32,7 +32,7 @@ func (f *pipelineFixture) startWorker(b *testing.B, i int) {
 	a, route := f.newAgent(fmt.Sprintf("worker-%d", i))
 	id := strings.TrimSuffix(strings.TrimPrefix(route, "/api/v1/workers/"), "/claim")
 	f.wg.Go(func() { a.heartbeatLoop(f.ctx, id, hostCaps{FreeRAMMB: 2048, FreeDiskMB: 4096}) })
-	f.wg.Go(func() { a.pollLoop(f.ctx, id) })
+	f.wg.Go(func() { a.pollLoop(f.ctx, f.ctx, id) })
 	select {
 	case <-f.repo.empty:
 	case <-time.After(5 * time.Second):
