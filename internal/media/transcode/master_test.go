@@ -48,9 +48,6 @@ func TestBuildMasterPlaylist_CodecsMatchEncoderSettings(t *testing.T) {
 
 	// args.go pins -profile:v main -level 4.0 for every rung.
 	const wantCodec = "avc1.4d0028"
-	if codecString() != wantCodec {
-		t.Fatalf("codecString() = %s, want %s", codecString(), wantCodec)
-	}
 	if strings.Count(out, wantCodec) != 5 {
 		t.Errorf("expected every variant to advertise %s:\n%s", wantCodec, out)
 	}
@@ -87,6 +84,23 @@ func TestRungWidth_IsEven(t *testing.T) {
 			if w := r.Width(src[0], src[1]); w%2 != 0 {
 				t.Errorf("source %dx%d rung %s: width %d is odd", src[0], src[1], r.Name, w)
 			}
+		}
+	}
+}
+
+func BenchmarkRewriteVariant(b *testing.B) {
+	// Use a deterministic signer to isolate playlist overhead from storage.
+	var playlist strings.Builder
+	playlist.WriteString("#EXTM3U\n")
+	for i := range 120 {
+		fmt.Fprintf(&playlist, "#EXTINF:4,\nseg_%05d.ts\n", i)
+	}
+	playlist.WriteString("#EXT-X-ENDLIST\n")
+	raw := []byte(playlist.String())
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := RewriteVariantPlaylist(raw, "example", 1, "720p", fakePresigner{}); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
@@ -154,5 +168,31 @@ func TestRenditionPrefix_IsDeterministic(t *testing.T) {
 	// be dropped by lifecycle rule once the new one is live.
 	if RenditionPrefix("asset-1", 2, "720p") == a {
 		t.Error("pipeline version does not affect the prefix")
+	}
+}
+
+func TestRewritePlaylistLines(t *testing.T) {
+	identity := func(line string) (string, error) { return line, nil }
+	for in, want := range map[string]string{
+		"":                        "",
+		"\r\n":                    "\n",
+		"#EXTM3U\r\n\r\nseg.ts\r": "#EXTM3U\n\nseg.ts\n",
+		"#EXTM3U\nseg.ts":         "#EXTM3U\nseg.ts\n",
+	} {
+		got, err := RewritePlaylist([]byte(in), identity)
+		if err != nil || string(got) != want {
+			t.Errorf("rewrite %q = %q, %v, want %q", in, got, err, want)
+		}
+	}
+	oversized := strings.Repeat("a", 1<<20)
+	if _, err := RewritePlaylist([]byte(oversized), identity); err == nil {
+		t.Fatal("accepted oversized line")
+	}
+}
+
+func TestVariantRejectsEmbeddedURI(t *testing.T) {
+	raw := []byte("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,uRi=\"external\"\n")
+	if _, err := RewriteVariantPlaylist(raw, "asset", 1, "720p", fakePresigner{}); err == nil {
+		t.Fatal("accepted a URI directive")
 	}
 }

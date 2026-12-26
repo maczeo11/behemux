@@ -1,6 +1,7 @@
 package transcode
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -71,7 +72,7 @@ func (c *Config) applyDefaults() {
 		c.HeartbeatEach = c.LeaseTTL / 3
 	}
 	if c.JobTimeout <= 0 {
-		c.JobTimeout = 2 * time.Hour // TODO: maybe lower this for shorter videos
+		c.JobTimeout = 2 * time.Hour
 	}
 	if c.MaxAttempts <= 0 {
 		c.MaxAttempts = 3
@@ -144,38 +145,28 @@ func (w *Worker) process(parent context.Context, job *Job) {
 	jobCtx, cancel := context.WithTimeout(parent, w.cfg.JobTimeout)
 	defer cancel()
 
-	state := &jobState{tasks: nil}
-	stolen := make(chan struct{})
-	var stolenOnce sync.Once
-
-	hbDone := make(chan struct{})
-	go func() {
-		defer close(hbDone)
-		w.heartbeat(jobCtx, job, state, func() {
-			stolenOnce.Do(func() { close(stolen) })
+	state := &jobState{tasks: []Task{}}
+	var heartbeat sync.WaitGroup
+	var lostLease bool
+	heartbeat.Go(func() {
+		lostLease = w.heartbeat(jobCtx, job, state)
+		if lostLease {
 			cancel()
-		})
-	}()
+		}
+	})
 
 	err := w.runJob(jobCtx, job, state)
 	cancel()
-	<-hbDone
+	heartbeat.Wait()
 
-	select {
-	case <-stolen:
-		// someone else owns it now, don't write anything
-		log.Warn("job was reclaimed by another worker; abandoning without writing")
-		return
-	default:
-	}
-
+	var re *RejectError
 	switch {
+	case lostLease || errors.Is(err, ErrJobStolen):
+		log.Warn("job was reclaimed by another worker; abandoning without writing")
 	case err == nil:
 		log.Info("job succeeded")
 
-	case isReject(err):
-		var re *RejectError
-		errors.As(err, &re)
+	case errors.As(err, &re):
 		log.Info("asset rejected", "reason", re.Reason, "detail", re.Detail)
 		if ferr := w.jobs.Reject(context.WithoutCancel(parent), job.ID, job.AssetID,
 			w.cfg.WorkerID, re.Reason, re.Detail, state.probeRaw); ferr != nil {
@@ -202,9 +193,7 @@ type jobState struct {
 func (s *jobState) snapshot() (float64, float64, []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tasks := make([]Task, len(s.tasks))
-	copy(tasks, s.tasks)
-	b, _ := json.Marshal(tasks)
+	b, _ := json.Marshal(s.tasks)
 	return OverallProgress(s.tasks), s.speed, b
 }
 
@@ -225,16 +214,15 @@ func (s *jobState) update(i int, p Progress, done bool) {
 	}
 }
 
-// heartbeat extends the lease. If the UPDATE matches 0 rows, another worker
-// reclaimed the job and we need to stop.
-func (w *Worker) heartbeat(ctx context.Context, job *Job, state *jobState, onStolen func()) {
+// heartbeat returns true only when the store confirms loss of ownership.
+func (w *Worker) heartbeat(ctx context.Context, job *Job, state *jobState) bool {
 	t := time.NewTicker(w.cfg.HeartbeatEach)
 	defer t.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return false
 		case <-t.C:
 			progress, speed, tasks := state.snapshot()
 			ok, err := w.jobs.Heartbeat(ctx, job.ID, w.cfg.WorkerID, w.cfg.LeaseTTL, progress, speed, tasks)
@@ -244,9 +232,7 @@ func (w *Worker) heartbeat(ctx context.Context, job *Job, state *jobState, onSto
 				continue
 			}
 			if !ok {
-				w.log.Warn("lease lost", "job_id", job.ID)
-				onStolen()
-				return
+				return true
 			}
 		}
 	}
@@ -281,18 +267,12 @@ func (w *Worker) runJob(ctx context.Context, job *Job, state *jobState) error {
 	state.tasks = NewTasks(ladder)
 	state.mu.Unlock()
 
-	// temp dir per job
+	if err := os.MkdirAll(w.cfg.WorkDir, 0o750); err != nil {
+		return fmt.Errorf("create work dir: %w", err)
+	}
 	dir, err := os.MkdirTemp(w.cfg.WorkDir, "bm-"+job.ID.String()+"-")
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return fmt.Errorf("temp dir: %w", err)
-		}
-		if mkErr := os.MkdirAll(w.cfg.WorkDir, 0o750); mkErr != nil { //nolint:gosec // work dir needs group read for ffmpeg child
-			return fmt.Errorf("create work dir: %w", mkErr)
-		}
-		if dir, err = os.MkdirTemp(w.cfg.WorkDir, "bm-"+job.ID.String()+"-"); err != nil {
-			return fmt.Errorf("temp dir: %w", err)
-		}
+		return fmt.Errorf("temp dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
@@ -303,10 +283,7 @@ func (w *Worker) runJob(ctx context.Context, job *Job, state *jobState) error {
 		firstErr error
 	)
 	for i, rung := range ladder {
-		wg.Add(1)
-		go func(i int, rung Rung) {
-			defer wg.Done()
-
+		wg.Go(func() {
 			select {
 			case w.sem <- struct{}{}:
 				defer func() { <-w.sem }()
@@ -326,7 +303,7 @@ func (w *Worker) runJob(ctx context.Context, job *Job, state *jobState) error {
 				return
 			}
 			state.update(i, Progress{Fraction: 1}, true)
-		}(i, rung)
+		})
 	}
 	wg.Wait()
 
@@ -367,13 +344,10 @@ func (w *Worker) runJob(ctx context.Context, job *Job, state *jobState) error {
 		}
 	}
 
-	// master playlist last
-	masterPath := filepath.Join(dir, "master.m3u8")
-	if err := os.WriteFile(masterPath, BuildMasterPlaylist(ladder, dispW, dispH), 0o600); err != nil { //nolint:gosec // master playlist is uploaded then removed
-		return fmt.Errorf("write master: %w", err)
-	}
+	// Publish the master last, after every variant it references is available.
+	master := BuildMasterPlaylist(ladder, dispW, dispH)
 	masterKey := MasterKey(job.AssetID.String(), job.PipelineVersion)
-	if err := w.uploadFile(ctx, masterPath, masterKey, "application/vnd.apple.mpegurl"); err != nil {
+	if err := w.store.Put(ctx, masterKey, bytes.NewReader(master), int64(len(master)), PlaylistMIME); err != nil {
 		return fmt.Errorf("upload master: %w", err)
 	}
 
@@ -402,7 +376,7 @@ func (w *Worker) uploadDir(ctx context.Context, localDir, keyPrefix string) erro
 		}
 		ct := "video/mp2t"
 		if filepath.Ext(e.Name()) == ".m3u8" {
-			ct = "application/vnd.apple.mpegurl"
+			ct = PlaylistMIME
 		}
 		if err := w.uploadFile(ctx, filepath.Join(localDir, e.Name()),
 			path.Join(keyPrefix, e.Name()), ct); err != nil {
@@ -424,9 +398,4 @@ func (w *Worker) uploadFile(ctx context.Context, localPath, key, contentType str
 		return err
 	}
 	return w.store.Put(ctx, key, f, st.Size(), contentType)
-}
-
-func isReject(err error) bool {
-	var re *RejectError
-	return errors.As(err, &re)
 }

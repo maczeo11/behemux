@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -99,5 +100,19 @@ func TestOverallProgress_IsWeighted(t *testing.T) {
 func TestOverallProgress_Empty(t *testing.T) {
 	if got := OverallProgress(nil); got != 0 {
 		t.Errorf("empty progress = %v, want 0", got)
+	}
+}
+
+func TestTrackProgressTimestampUnits(t *testing.T) {
+	input := strings.Join([]string{
+		"out_time_us=1000000", "out_time_ms=1000000", "progress=continue",
+		"out_time_us=2000000", "out_time_ms=9000000", "progress=continue",
+		"out_time_ms=9000000", "out_time_us=3000000", "progress=continue",
+		"out_time_ms=4000000", "progress=continue",
+	}, "\n")
+	var got []float64
+	TrackProgress(strings.NewReader(input), 10_000_000, func(p Progress) { got = append(got, p.Fraction) })
+	if !slices.Equal(got, []float64{0.1, 0.2, 0.3, 0.4}) {
+		t.Fatalf("unexpected progress fractions %v", got)
 	}
 }

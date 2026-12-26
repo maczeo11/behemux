@@ -224,44 +224,14 @@ func (a *agentClient) executeTask(ctx context.Context, task *scheduler.Task, inp
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	wg.Go(func() {
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				p := a.progress.Load()
-				beat, stop := context.WithTimeout(ctx, 10*time.Second)
-				err := a.postJSON(beat, "/api/v1/tasks/"+task.ID.String()+"/heartbeat", a.token, map[string]any{"attempt": task.Attempt, "progress": p.Fraction, "speed": p.Speed}, nil)
-				stop()
-				if err != nil {
-					log.Warn("could not renew task lease", "error", err)
-					cancel()
-					return
-				}
-			}
+		if err := a.renewTaskLease(ctx, task); err != nil {
+			log.Warn("could not renew task lease", "error", err)
+			cancel()
 		}
 	})
 	defer func() { cancel(); wg.Wait() }()
 
-	var err error
-	var result json.RawMessage
-	switch task.Type {
-	case scheduler.TaskProbe:
-		var pr *transcode.Probe
-		pr, err = a.prober.Run(ctx, inputURL)
-		if err == nil {
-			result = pr.Raw
-		}
-	case scheduler.TaskEncodeRung:
-		err = a.runEncodeRung(ctx, task, inputURL)
-	case scheduler.TaskPoster:
-		err = a.runPoster(ctx, task, inputURL)
-	default:
-		err = fmt.Errorf("unsupported task type %s", task.Type)
-	}
-
+	result, err := a.processTask(ctx, task, inputURL)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -288,43 +258,66 @@ func (a *agentClient) executeTask(ctx context.Context, task *scheduler.Task, inp
 	log.Info("task finished", "status", completion.Status)
 }
 
-func (a *agentClient) runEncodeRung(ctx context.Context, task *scheduler.Task, inputURL string) error {
-	rung, ok := findRung(task.RungName)
-	if !ok {
-		return fmt.Errorf("unknown rung %q", task.RungName)
+// renewTaskLease stops when processing finishes or the API refuses a renewal.
+func (a *agentClient) renewTaskLease(ctx context.Context, task *scheduler.Task) error {
+	route := "/api/v1/tasks/" + task.ID.String() + "/heartbeat"
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			p := a.progress.Load()
+			beat, cancel := context.WithTimeout(ctx, 10*time.Second)
+			err := a.postJSON(beat, route, a.token, map[string]any{
+				"attempt": task.Attempt, "progress": p.Fraction, "speed": p.Speed,
+			}, nil)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (a *agentClient) processTask(ctx context.Context, task *scheduler.Task, inputURL string) (json.RawMessage, error) {
+	if task.Type == scheduler.TaskProbe {
+		probe, err := a.prober.Run(ctx, inputURL)
+		if err != nil {
+			return nil, err
+		}
+		return probe.Raw, nil
+	}
+
+	// Rendered files belong to one attempt and live until upload finishes.
+	if err := os.MkdirAll(a.workDir, 0o750); err != nil {
+		return nil, err
 	}
 	dir, err := os.MkdirTemp(a.workDir, "task-"+task.ID.String()+"-")
 	if err != nil {
-		if mkErr := os.MkdirAll(a.workDir, 0o750); mkErr != nil {
-			return mkErr
-		}
-		if dir, err = os.MkdirTemp(a.workDir, "task-"+task.ID.String()+"-"); err != nil {
-			return err
-		}
+		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	if err := a.runner.RunRendition(ctx, inputURL, rung, dir, int64(task.DurationSecs*1e6), func(p transcode.Progress) { a.progress.Store(&p) }); err != nil {
-		return err
+	switch task.Type {
+	case scheduler.TaskPoster:
+		err = a.runner.ExtractPoster(ctx, inputURL, task.DurationSecs, filepath.Join(dir, "poster.webp"))
+	case scheduler.TaskEncodeRung:
+		rung, ok := findRung(task.RungName)
+		if !ok {
+			return nil, fmt.Errorf("unknown rung %q", task.RungName)
+		}
+		err = a.runner.RunRendition(ctx, inputURL, rung, dir, int64(task.DurationSecs*1e6), func(p transcode.Progress) {
+			a.progress.Store(&p)
+		})
+	default:
+		return nil, fmt.Errorf("unsupported task type %s", task.Type)
 	}
-	return a.uploadDirPresigned(ctx, task, dir)
-}
-
-func (a *agentClient) runPoster(ctx context.Context, task *scheduler.Task, inputURL string) error {
-	if err := os.MkdirAll(a.workDir, 0o750); err != nil {
-		return err
-	}
-	dir, err := os.MkdirTemp(a.workDir, "poster-"+task.ID.String()+"-")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-
-	posterPath := filepath.Join(dir, "poster.webp")
-	if err := a.runner.ExtractPoster(ctx, inputURL, task.DurationSecs, posterPath); err != nil {
-		return err
-	}
-	return a.uploadDirPresigned(ctx, task, dir)
+	return nil, a.uploadDirPresigned(ctx, task, dir)
 }
 
 func (a *agentClient) uploadDirPresigned(ctx context.Context, task *scheduler.Task, dir string) error {
@@ -332,7 +325,7 @@ func (a *agentClient) uploadDirPresigned(ctx context.Context, task *scheduler.Ta
 	if err != nil {
 		return err
 	}
-	var files []string
+	files := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if !e.IsDir() {
 			files = append(files, e.Name())

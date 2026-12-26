@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,6 +63,36 @@ func (f *fakeStore) FailTask(_ context.Context, _, _ uuid.UUID, _ int, _ string,
 
 type fakePresigner struct{}
 
+type segmentStore struct {
+	fakePresigner
+	playlist string
+	checks   atomic.Int32
+}
+
+func (s *segmentStore) Get(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader(s.playlist)), nil
+}
+
+func (s *segmentStore) Stat(context.Context, string) (int64, string, error) {
+	s.checks.Add(1)
+	return 1, "video/mp2t", nil
+}
+
+func TestVerifyOutputSegmentBudget(t *testing.T) {
+	task := &Task{Type: TaskEncodeRung, RungName: "360p"}
+	for _, count := range []int{0, 1, 9, 1999, 2000} {
+		store := &segmentStore{playlist: "#EXTM3U\n" + strings.Repeat("seg_00000.ts\n", count) + "#EXT-X-ENDLIST\n"}
+		err := verifyOutput(t.Context(), store, task)
+		if count == 0 || count == 2000 {
+			if err == nil || store.checks.Load() != 0 {
+				t.Errorf("%d segments should fail before checking storage", count)
+			}
+		} else if err != nil || int(store.checks.Load()) != count {
+			t.Errorf("%d segments: got %d checks, error %v", count, store.checks.Load(), err)
+		}
+	}
+}
+
 func (fakePresigner) Get(context.Context, string) (io.ReadCloser, error) { return nil, ErrTaskStolen }
 func (fakePresigner) Stat(context.Context, string) (int64, string, error) {
 	return 0, "", ErrTaskStolen
@@ -113,5 +145,30 @@ func TestHandler_RegisterAndPresignUploadSafety(t *testing.T) {
 	r.ServeHTTP(w3, req3)
 	if w3.Code != http.StatusOK {
 		t.Fatalf("presign-upload: got %d (%s)", w3.Code, w3.Body.String())
+	}
+}
+
+func TestTaskRouteValidation(t *testing.T) {
+	h := NewHandler(&fakeStore{}, fakePresigner{})
+	for name, handler := range map[string]gin.HandlerFunc{
+		"presign": h.PresignUpload, "heartbeat": h.HeartbeatTask,
+		"complete": h.CompleteTask, "fail": h.FailTask,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, authenticated := range []bool{false, true} {
+				w := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(w)
+				c.Params = gin.Params{{Key: "id", Value: "invalid"}}
+				want := http.StatusUnauthorized
+				if authenticated {
+					c.Set(workerContextKey, &Worker{ID: uuid.New()})
+					want = http.StatusBadRequest
+				}
+				handler(c)
+				if w.Code != want || !c.IsAborted() {
+					t.Errorf("authenticated=%v: got %d, want abort %d", authenticated, w.Code, want)
+				}
+			}
+		})
 	}
 }

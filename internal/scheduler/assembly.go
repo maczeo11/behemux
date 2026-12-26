@@ -148,7 +148,7 @@ func (r *Repo) AssembleNext(parent context.Context, store MasterStore) (bool, er
 	if err != nil {
 		return true, err
 	}
-	if err = store.Put(ctx, key, bytes.NewBufferString(master), int64(len(master)), "application/vnd.apple.mpegurl"); err != nil {
+	if err = store.Put(ctx, key, bytes.NewBufferString(master), int64(len(master)), transcode.PlaylistMIME); err != nil {
 		return true, err
 	}
 	tx, err := r.pool.Begin(ctx)

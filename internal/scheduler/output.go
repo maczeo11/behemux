@@ -42,7 +42,7 @@ func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
 		return errors.New("incomplete playlist")
 	}
 	var segments []string
-	for _, line := range strings.Split(raw, "\n") {
+	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.Contains(strings.ToUpper(line), "URI=") {
 			return errors.New("external reference")
@@ -50,22 +50,26 @@ func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if len(segments) >= maxUploadFiles-1 {
+			return errors.New("invalid segment count")
+		}
 		if !segmentName.MatchString(line) {
 			return errors.New("invalid segment")
 		}
 		segments = append(segments, line)
 	}
-	if len(segments) == 0 || len(segments) > 1999 {
+	if len(segments) == 0 {
 		return errors.New("invalid segment count")
 	}
 	// Bound parallel HEAD requests per finishing rendition.
 	var wg sync.WaitGroup
-	failures := make([]error, len(segments))
-	for i := range min(8, len(segments)) {
+	parallelism := min(8, len(segments))
+	failures := make([]error, parallelism)
+	for i := range parallelism {
 		wg.Go(func() {
-			for j := i; j < len(segments); j += 8 {
+			for j := i; j < len(segments); j += parallelism {
 				if err := check(segments[j]); err != nil {
-					failures[j] = err
+					failures[i] = err
 					return
 				}
 			}

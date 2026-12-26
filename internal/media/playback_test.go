@@ -78,6 +78,17 @@ func withErrorMapping() gin.HandlerFunc {
 	}
 }
 
+func BenchmarkRewriteMaster(b *testing.B) {
+	asset := readyAsset()
+	raw := []byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2996000\n720p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1498000\n480p/index.m3u8\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := rewriteMasterRefs(raw, asset); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func TestPlaybackMaster_RewritesVariantRefs(t *testing.T) {
 	asset := readyAsset()
 	store := &fakePlaybackStore{
@@ -101,8 +112,8 @@ func TestPlaybackMaster_RewritesVariantRefs(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
 	}
-	if ct := w.Header().Get("Content-Type"); ct != playlistMIME {
-		t.Errorf("expected Content-Type %q, got %q", playlistMIME, ct)
+	if ct := w.Header().Get("Content-Type"); ct != "application/vnd.apple.mpegurl" {
+		t.Errorf("expected Content-Type %q, got %q", "application/vnd.apple.mpegurl", ct)
 	}
 	if cc := w.Header().Get("Cache-Control"); cc != "no-store" {
 		t.Errorf("expected Cache-Control no-store, got %q", cc)

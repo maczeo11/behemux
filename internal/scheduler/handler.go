@@ -17,6 +17,9 @@ import (
 	"github.com/maczeo11/behemux/internal/platform/httpx"
 )
 
+// A rendition upload includes the variant playlist and its segments.
+const maxUploadFiles = 2000
+
 const workerContextKey = "behemux_worker"
 
 var segmentName = regexp.MustCompile(`^seg_[0-9]{5}\.ts$`)
@@ -153,7 +156,7 @@ func (h *Handler) Register(c *gin.Context) {
 
 // Heartbeat handles POST /api/v1/workers/:id/heartbeat.
 func (h *Handler) Heartbeat(c *gin.Context) {
-	w, ok := h.requireMatchingWorker(c)
+	w, ok := requireMatchingWorker(c)
 	if !ok {
 		return
 	}
@@ -175,7 +178,7 @@ func (h *Handler) Heartbeat(c *gin.Context) {
 
 // Claim handles POST /api/v1/workers/:id/claim.
 func (h *Handler) Claim(c *gin.Context) {
-	w, ok := h.requireMatchingWorker(c)
+	w, ok := requireMatchingWorker(c)
 	if !ok {
 		return
 	}
@@ -221,14 +224,8 @@ func (h *Handler) Claim(c *gin.Context) {
 
 // PresignUpload handles POST /api/v1/tasks/:id/presign-upload.
 func (h *Handler) PresignUpload(c *gin.Context) {
-	w, ok := currentWorker(c)
+	w, taskID, ok := taskRequest(c)
 	if !ok {
-		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))
-		return
-	}
-	taskID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		httpx.Abort(c, errs.Invalid("INVALID_ID", "task id is not a uuid"))
 		return
 	}
 	var body struct {
@@ -238,8 +235,8 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 	if !httpx.BindJSON(c, &body) {
 		return
 	}
-	if len(body.Files) == 0 || len(body.Files) > 2000 {
-		httpx.Abort(c, errs.Invalid("INVALID_FILES", "files must contain 1..2000 entries"))
+	if len(body.Files) == 0 || len(body.Files) > maxUploadFiles {
+		httpx.Abort(c, errs.Invalid("INVALID_FILES", "files must contain 1..%d entries", maxUploadFiles))
 		return
 	}
 	task, err := h.store.GetOwnedRunningTask(c.Request.Context(), taskID, w.ID, body.Attempt)
@@ -276,14 +273,8 @@ func (h *Handler) PresignUpload(c *gin.Context) {
 
 // HeartbeatTask handles POST /api/v1/tasks/:id/heartbeat.
 func (h *Handler) HeartbeatTask(c *gin.Context) {
-	w, ok := currentWorker(c)
+	w, taskID, ok := taskRequest(c)
 	if !ok {
-		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))
-		return
-	}
-	taskID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		httpx.Abort(c, errs.Invalid("INVALID_ID", "task id is not a uuid"))
 		return
 	}
 	var body struct {
@@ -308,14 +299,8 @@ func (h *Handler) HeartbeatTask(c *gin.Context) {
 
 // CompleteTask handles POST /api/v1/tasks/:id/complete.
 func (h *Handler) CompleteTask(c *gin.Context) {
-	w, ok := currentWorker(c)
+	w, taskID, ok := taskRequest(c)
 	if !ok {
-		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))
-		return
-	}
-	taskID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		httpx.Abort(c, errs.Invalid("INVALID_ID", "task id is not a uuid"))
 		return
 	}
 	var body struct {
@@ -356,14 +341,8 @@ func (h *Handler) CompleteTask(c *gin.Context) {
 
 // FailTask handles POST /api/v1/tasks/:id/fail.
 func (h *Handler) FailTask(c *gin.Context) {
-	w, ok := currentWorker(c)
+	w, taskID, ok := taskRequest(c)
 	if !ok {
-		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))
-		return
-	}
-	taskID, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		httpx.Abort(c, errs.Invalid("INVALID_ID", "task id is not a uuid"))
 		return
 	}
 	var body struct {
@@ -374,7 +353,7 @@ func (h *Handler) FailTask(c *gin.Context) {
 	if !httpx.BindJSON(c, &body) {
 		return
 	}
-	err = h.store.FailTask(c.Request.Context(), taskID, w.ID, body.Attempt, body.Reason, body.Retryable)
+	err := h.store.FailTask(c.Request.Context(), taskID, w.ID, body.Attempt, body.Reason, body.Retryable)
 	if errors.Is(err, ErrTaskStolen) {
 		httpx.Abort(c, errs.Conflict("TASK_STOLEN", "worker no longer holds active lease for task"))
 		return
@@ -386,7 +365,23 @@ func (h *Handler) FailTask(c *gin.Context) {
 	httpx.OK(c, gin.H{"status": "recorded"})
 }
 
-func (h *Handler) requireMatchingWorker(c *gin.Context) (*Worker, bool) {
+// taskRequest validates the route and identity. Store operations still fence
+// each mutation by worker, lease and attempt.
+func taskRequest(c *gin.Context) (*Worker, uuid.UUID, bool) {
+	w, ok := currentWorker(c)
+	if !ok {
+		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))
+		return nil, uuid.Nil, false
+	}
+	taskID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		httpx.Abort(c, errs.Invalid("INVALID_ID", "task id is not a uuid"))
+		return nil, uuid.Nil, false
+	}
+	return w, taskID, true
+}
+
+func requireMatchingWorker(c *gin.Context) (*Worker, bool) {
 	w, ok := currentWorker(c)
 	if !ok {
 		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "worker authentication required"))

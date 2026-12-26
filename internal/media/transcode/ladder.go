@@ -1,9 +1,6 @@
 package transcode
 
-import (
-	"fmt"
-	"math"
-)
+import "math"
 
 // Rung is one step of the ABR ladder.
 //
@@ -85,20 +82,8 @@ func DisplayDimensions(width, height, rotation int) (int, int) {
 	return width, height
 }
 
-// codecString is the RFC 6381 identifier for the encode settings in args.go.
-//
-// Every rung is encoded with `-profile:v main -level 4.0`, so every rung is
-// main@4.0 -> avc1.4d4028. Deriving it here rather than hardcoding a table means
-// it cannot drift from the encoder settings.
+// RFC 6381 identifiers for the Main@4.0 and AAC-LC settings in args.go.
 const (
-	profileMainHex = 0x4d // Main
-	levelHex       = 0x28 // 4.0
-	constraintHex  = 0x00
+	videoCodecString = "avc1.4d0028"
+	audioCodecString = "mp4a.40.2"
 )
-
-func codecString() string {
-	return fmt.Sprintf("avc1.%02x%02x%02x", profileMainHex, constraintHex, levelHex)
-}
-
-// audioCodecString is AAC-LC.
-const audioCodecString = "mp4a.40.2"

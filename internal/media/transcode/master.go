@@ -1,13 +1,15 @@
 package transcode
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"path"
 	"sort"
 	"strings"
 )
+
+// PlaylistMIME is shared by object uploads and authenticated playback.
+const PlaylistMIME = "application/vnd.apple.mpegurl"
 
 // BuildMasterPlaylist renders the master m3u8 for a completed ladder.
 //
@@ -35,7 +37,7 @@ func BuildMasterPlaylist(ladder []Rung, srcW, srcH int) []byte {
 		fmt.Fprintf(&b,
 			"#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%dx%d,CODECS=\"%s,%s\"\n",
 			r.PeakBandwidth(), r.AverageBandwidth(), w, r.Height,
-			codecString(), audioCodecString)
+			videoCodecString, audioCodecString)
 		fmt.Fprintf(&b, "%s/index.m3u8\n", r.Name)
 	}
 	return b.Bytes()
@@ -73,40 +75,46 @@ type Presigner interface {
 // The API serves only playlists - a few KB of text. Segments go straight from
 // storage to the player, so video bytes still never pass through Go.
 func RewriteVariantPlaylist(playlist []byte, assetID string, pipelineVersion int, rung string, p Presigner) ([]byte, error) {
-	var out bytes.Buffer
-	sc := bufio.NewScanner(bytes.NewReader(playlist))
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-
 	prefix := RenditionPrefix(assetID, pipelineVersion, rung)
-
-	for sc.Scan() {
-		line := sc.Text()
-		if strings.HasPrefix(line, "#") && strings.Contains(strings.ToUpper(line), "URI=") {
-			return nil, fmt.Errorf("unsupported playlist URI directive")
+	return RewritePlaylist(playlist, func(line string) (string, error) {
+		if strings.HasPrefix(line, "#") {
+			if strings.Contains(strings.ToUpper(line), "URI=") {
+				return "", fmt.Errorf("unsupported playlist URI directive")
+			}
+			return line, nil
 		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			out.WriteString(line)
-			out.WriteByte('\n')
-			continue
-		}
-
-		// A media line. Validate before signing: this playlist is a file we
-		// generated, but treating it as untrusted input costs two lines and
-		// closes the path where a crafted filename becomes a signed URL to an
-		// arbitrary object.
+		// Never let a playlist reference turn into a signature for another object.
 		if strings.ContainsAny(line, "/\\") || strings.Contains(line, "..") {
-			return nil, fmt.Errorf("unexpected path in playlist: %q", line)
+			return "", fmt.Errorf("unexpected path in playlist: %q", line)
 		}
-
 		url, err := p.PresignedGet(path.Join(prefix, line))
 		if err != nil {
-			return nil, fmt.Errorf("presign %q: %w", line, err)
+			return "", fmt.Errorf("presign %q: %w", line, err)
 		}
-		out.WriteString(url)
+		return url, nil
+	})
+}
+
+// RewritePlaylist maps nonempty HLS lines, preserving blank lines and
+// normalizing CRLF and a missing final newline as bufio.ScanLines does.
+func RewritePlaylist(raw []byte, rewrite func(string) (string, error)) ([]byte, error) {
+	// The playlist is already in memory. Iterate it without a second scanner buffer.
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for line := range strings.Lines(string(raw)) {
+		const maxLine = 1 << 20
+		if len(line) > maxLine || (len(line) == maxLine && !strings.HasSuffix(line, "\n")) {
+			return nil, fmt.Errorf("playlist line too long")
+		}
+		line = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
+		if line != "" {
+			text, err := rewrite(line)
+			if err != nil {
+				return nil, err
+			}
+			out.WriteString(text)
+		}
 		out.WriteByte('\n')
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	return out.Bytes(), nil
 }

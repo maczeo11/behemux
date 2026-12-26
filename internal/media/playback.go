@@ -1,8 +1,6 @@
 package media
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -29,8 +27,6 @@ import (
 // a segment URL out of DevTools gets a link that dies within minutes instead
 // of a permanent download.
 const SegmentURLTTL = 10 * time.Minute
-
-const playlistMIME = "application/vnd.apple.mpegurl"
 
 // maxPlaylistBytes caps how much playlist text is read from storage.
 const maxPlaylistBytes = 1 << 20 // 1MB
@@ -222,26 +218,16 @@ func rewriteMasterRefs(raw []byte, asset *PlaybackAsset) ([]byte, error) {
 			known[path.Join(r.Name, dir, "index.m3u8")] = r.Name
 		}
 	}
-	var out bytes.Buffer
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		if line == "" || strings.HasPrefix(line, "#") {
-			out.WriteString(line)
-			out.WriteByte('\n')
-			continue
+	return transcode.RewritePlaylist(raw, func(line string) (string, error) {
+		if strings.HasPrefix(line, "#") {
+			return line, nil
 		}
 		rung, ok := known[line]
 		if !ok || !rungNamePattern.MatchString(rung) {
-			return nil, fmt.Errorf("unexpected variant reference in master playlist: %q", line)
+			return "", fmt.Errorf("unexpected variant reference in master playlist: %q", line)
 		}
-		out.WriteString("variants/" + rung + "/index.m3u8\n")
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
+		return "variants/" + rung + "/index.m3u8", nil
+	})
 }
 
 // readPlaylist fetches one playlist object from private storage.
@@ -265,7 +251,7 @@ func readPlaylist(ctx context.Context, store PlaybackStore, key string) ([]byte,
 // re-sign segments each time instead of replaying stale signed URLs.
 func servePlaylist(c *gin.Context, body []byte) {
 	c.Header("Cache-Control", "no-store")
-	c.Data(http.StatusOK, playlistMIME, body)
+	c.Data(http.StatusOK, transcode.PlaylistMIME, body)
 }
 
 // playbackPresigner adapts PlaybackStore to transcode.Presigner with the

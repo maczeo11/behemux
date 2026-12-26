@@ -28,6 +28,7 @@ type Progress struct {
 func TrackProgress(stdout io.Reader, totalMicros int64, onUpdate func(Progress)) {
 	sc := bufio.NewScanner(stdout)
 	var cur Progress
+	var haveMicros bool
 
 	for sc.Scan() {
 		k, v, ok := strings.Cut(strings.TrimSpace(sc.Text()), "=")
@@ -47,10 +48,12 @@ func TrackProgress(stdout io.Reader, totalMicros int64, onUpdate func(Progress))
 			if err != nil || n < 0 || totalMicros <= 0 {
 				continue
 			}
-			if k == "out_time_ms" {
-				n *= 1000 // FFmpeg's out_time_ms is actually microseconds on some
-				// builds; treat the _us key as authoritative when both appear.
+			// FFmpeg emits microseconds under both names. Prefer the explicit
+			// field when a block contains both, regardless of their order.
+			if k == "out_time_ms" && haveMicros {
+				continue
 			}
+			haveMicros = k == "out_time_us"
 			cur.Fraction = math.Min(float64(n)/float64(totalMicros), 1.0)
 		case "speed":
 			if f, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(v), "x"), 64); err == nil {
@@ -61,6 +64,7 @@ func TrackProgress(stdout io.Reader, totalMicros int64, onUpdate func(Progress))
 				cur.Fraction = 1.0
 			}
 			onUpdate(cur)
+			haveMicros = false
 		}
 	}
 }
@@ -75,7 +79,7 @@ type Task struct {
 	weight float64 // encode cost proxy; not serialised
 }
 
-// OverallProgress is a duration-weighted average, not a plain mean.
+// OverallProgress is a bitrate-weighted average.
 //
 // The 1080p rung takes several times longer than 360p, so averaging them
 // equally makes the bar leap forward when the cheap rungs finish and then appear
