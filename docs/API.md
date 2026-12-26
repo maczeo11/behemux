@@ -16,7 +16,8 @@ Worker gateway routes (`/workers/:id/*`, `/tasks/:id/*`) require a **Worker Toke
 - **Generation (`internal/tenancy/model.go`):** `24` random bytes (`192` bits) from `crypto/rand`, hex-encoded (`48` chars) and prefixed with `bm_live_` (org API keys) or `bm_wrk_` (worker tokens). A short `key_prefix` is kept for display/logs.
 - **Storage (`api_keys`):** Plaintext is returned once at creation. Postgres stores only the `SHA-256` hex digest in `key_hash` (`UNIQUE`), plus `scopes`, `org_id`, `revoked_at`, and `last_used_at`. Fast SHA-256 is appropriate because keys are high-entropy random tokens (unlike human passwords) and allows a single indexed lookup.
 - **Verification:** Middleware hashes the bearer token with `SHA-256` and matches `WHERE key_hash = $1 AND revoked_at IS NULL`, updating `last_used_at` and attaching `org_id` + `scopes`.
-- Uploads require `ingest`, worker registration requires `worker`, and video status and playlists require `playback` for API keys. Admin-key restrictions on organization management remain a separate follow-up.
+- Uploads require `ingest`, worker registration requires `worker`, and video status and playlists require `playback` for API keys. Only user identities may create organizations. Key management requires OWNER or ADMIN membership and, for API keys, admin scope bound to that same organization.
+- Public API writes share a Redis limit of 240 requests per 60-second window per TCP peer IP. HTTP 429 includes Retry-After. A reverse proxy shares this budget across clients behind it. GET routes and worker-token endpoints are exempt. Writes continue if Redis fails.
 
 Error responses use a uniform JSON envelope:
 ```json

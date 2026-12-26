@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"log/slog"
@@ -39,10 +40,20 @@ type agentClient struct {
 	prober   *transcode.Prober
 	workDir  string
 	active   atomic.Bool
+	idleExit time.Duration
+	workCtx  context.Context
+	draining atomic.Bool
 	progress atomic.Pointer[transcode.Progress]
 }
 
 func main() {
+	idle := flag.Duration("idle-exit", 0, "exit after this duration without work (0 disables)")
+	grace := flag.Duration("drain-timeout", 2*time.Minute, "time to finish a claimed task after shutdown")
+	flag.Parse()
+	if *idle < 0 || *grace <= 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
 	apiURL := strings.TrimRight(envOr("BEHEMUX_API_URL", "http://localhost:8080"), "/")
 	if u, err := url.Parse(apiURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		fmt.Fprintf(os.Stderr, "invalid BEHEMUX_API_URL %q\n", apiURL)
@@ -86,11 +97,30 @@ func main() {
 		log.Info("registered worker", "worker_id", workerID, "arch", caps.Arch, "encoders", caps.Encoders)
 	}
 
+	work, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	cl.workCtx = work
+	cl.idleExit = *idle
 	var wg sync.WaitGroup
-	wg.Go(func() { cl.heartbeatLoop(ctx, workerID, caps) })
+	wg.Go(func() { cl.heartbeatLoop(work, workerID, caps) })
+	wg.Go(func() {
+		select {
+		case <-work.Done():
+			return
+		case <-ctx.Done():
+		}
+		cl.draining.Store(true)
+		timer := time.AfterFunc(*grace, cancel)
+		defer timer.Stop()
+		cl.report(work, workerID, caps, "DRAINING")
+		<-work.Done()
+	})
 	cl.pollLoop(ctx, workerID)
-	stop()
+	cancel()
 	wg.Wait()
+	final, finish := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer finish()
+	cl.report(final, workerID, caps, "OFFLINE")
 }
 
 func (a *agentClient) register(ctx context.Context, apiKey, name string, caps hostCaps) (string, string, error) {
@@ -125,27 +155,49 @@ func (a *agentClient) heartbeatLoop(ctx context.Context, workerID string, caps h
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			active := 0
-			if a.active.Load() {
-				active = 1
+			status := "ONLINE"
+			if a.draining.Load() {
+				status = "DRAINING"
 			}
-			_ = a.postJSON(ctx, "/api/v1/workers/"+workerID+"/heartbeat", a.token, map[string]any{
-				"free_ram_mb":  caps.FreeRAMMB,
-				"free_disk_mb": caps.FreeDiskMB,
-				"active_tasks": active,
-				"status":       "ONLINE",
-			}, nil)
+			a.report(ctx, workerID, caps, status)
 		}
 	}
 }
 
+func (a *agentClient) report(ctx context.Context, id string, caps hostCaps, status string) {
+	active := 0
+	if a.active.Load() {
+		active = 1
+	}
+	caps.refreshMemory()
+	if err := a.postJSON(ctx, "/api/v1/workers/"+id+"/heartbeat", a.token, map[string]any{
+		"free_ram_mb": caps.FreeRAMMB, "free_disk_mb": caps.FreeDiskMB, "active_tasks": active, "status": status,
+	}, nil); err != nil && ctx.Err() == nil {
+		a.log.Warn("worker heartbeat failed", "error", err)
+	}
+}
+
 func (a *agentClient) pollLoop(ctx context.Context, workerID string) {
+	lastWork := time.Now()
 	for ctx.Err() == nil {
+		claimCtx := ctx
+		cancel := func() {}
+		if a.idleExit > 0 {
+			if time.Since(lastWork) >= a.idleExit {
+				return
+			}
+			claimCtx, cancel = context.WithDeadline(ctx, lastWork.Add(a.idleExit))
+		}
 		var claim struct {
 			Task     *scheduler.Task `json:"task"`
 			InputURL string          `json:"input_url"`
 		}
-		if err := a.postJSON(ctx, "/api/v1/workers/"+workerID+"/claim?wait=1", a.token, map[string]any{}, &claim); err != nil {
+		err := a.postJSON(claimCtx, "/api/v1/workers/"+workerID+"/claim?wait=1", a.token, map[string]any{}, &claim)
+		cancel()
+		if err != nil {
+			if a.idleExit > 0 && time.Since(lastWork) >= a.idleExit {
+				return
+			}
 			if ctx.Err() != nil {
 				return
 			}
@@ -160,7 +212,12 @@ func (a *agentClient) pollLoop(ctx context.Context, workerID string) {
 		if claim.Task == nil {
 			continue
 		}
-		a.executeTask(ctx, claim.Task, claim.InputURL)
+		taskCtx := ctx
+		if a.workCtx != nil {
+			taskCtx = a.workCtx
+		}
+		a.executeTask(taskCtx, claim.Task, claim.InputURL)
+		lastWork = time.Now()
 	}
 }
 

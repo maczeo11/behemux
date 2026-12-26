@@ -84,6 +84,11 @@ func pipelineDB(t testing.TB) *pgxpool.Pool {
 // S3 needed by this test, including byte ranges for FFmpeg and signed chunk PUTs.
 func pipelineStorage(t testing.TB) *objectstore.Store {
 	t.Helper()
+	if endpoint := os.Getenv("TEST_MINIO_ENDPOINT"); endpoint != "" {
+		store, err := objectstore.New(objectstore.Config{Endpoint: endpoint, Region: "us-east-1", AccessKey: "minioadmin", SecretKey: "minioadmin"}, "behemux-originals")
+		must(t, err)
+		return store
+	}
 	var objects sync.Map
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("X-Amz-Signature") == "" && r.Header.Get("Authorization") == "" {

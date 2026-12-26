@@ -48,6 +48,9 @@ func (r *Repo) RunMaintenance(ctx context.Context, n *Notifications, store Maste
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if _, err := r.pool.Exec(ctx, `UPDATE workers SET status='OFFLINE',active_tasks=0 WHERE status IN ('ONLINE','DRAINING') AND last_heartbeat_at < now()-interval '45 seconds'`); err != nil && ctx.Err() == nil {
+				log.Error("reap stale workers", "error", err)
+			}
 		case <-n.assembly:
 		}
 	}

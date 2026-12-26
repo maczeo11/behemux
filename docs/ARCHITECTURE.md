@@ -11,7 +11,7 @@ PostgreSQL decides which work exists and who can complete it. JetStream delivers
 | PostgreSQL | Persist assets, memberships, jobs, tasks, leases, attempts and the outbox | Authority for ownership and status. Keep media bytes in object storage |
 | Embedded migrations and cmd/migrate | Version and apply the PostgreSQL schema | Run before binaries that require new tables or constraints |
 | PgBouncer | Pool database connections when configured in the DSN | Controls connection pressure. Query volume and lock contention still need measurement |
-| Redis | Provisioned in Compose for planned shared rate limiting | No active limiter or in-memory fallback yet. Never depend on it for job recovery |
+| Redis | Shared API write counter with a 60-second expiry | Writes continue when Redis is unavailable. Never depend on it for job recovery |
 | MinIO or S3 | Store original objects, renditions, HLS manifests, segments and posters | MinIO Client bootstraps local storage. PostgreSQL records which output is ready |
 | Transactional outbox | Commit event intent alongside the asset or job change | An unpublished row survives a dispatcher outage |
 | cmd/dispatcher | Read pending rows, publish with the event UUID as MsgID, then record publication after broker confirmation | Publication confirms broker acceptance only |

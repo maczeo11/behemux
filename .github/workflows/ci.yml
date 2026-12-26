@@ -24,6 +24,8 @@ jobs:
         with:
           go-version: "1.26"
       - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.16.0
 
   test:
     runs-on: ubuntu-latest
@@ -40,6 +42,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
       postgres:
         image: postgres:16-alpine
         env:
@@ -50,6 +56,8 @@ jobs:
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s --health-timeout 3s --health-retries 10
     env:
+      TEST_REDIS_ADDR: localhost:6379
+      TEST_MINIO_ENDPOINT: http://127.0.0.1:9000
       POSTGRES_DSN: postgres://postgres:integration@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7
@@ -58,13 +66,14 @@ jobs:
           go-version: "1.26"
       - name: Install test broker and prepare database
         run: |
+          docker compose -f deploy/docker-compose.yml run --rm minio-init
           sudo apt-get update
           sudo apt-get install -y ffmpeg
           go install github.com/nats-io/nats-server/v2@v2.10.29
           for file in migrations/*.up.sql; do
             psql "$POSTGRES_DSN" -v ON_ERROR_STOP=1 -f "$file"
           done
-      - run: go test -tags=integration -race -count=1 ./cmd/agent ./internal/scheduler ./internal/media ./internal/outbox ./internal/platform/events
+      - run: go test -tags=integration -race -count=1 ./cmd/api ./cmd/agent ./internal/observability ./internal/scheduler ./internal/media ./internal/outbox ./internal/platform/events
 
   build:
     runs-on: ubuntu-latest
@@ -83,6 +92,13 @@ jobs:
           go build -o bin/dispatcher ./cmd/dispatcher
           go build -o bin/transcoder ./cmd/transcoder
           go build -o bin/migrate    ./cmd/migrate
+      - name: Cross-build Linux ARM64
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o bin/arm64/ ./cmd/...
+      - name: Smoke-test non-root agent image
+        run: |
+          docker build -t behemux:ci .
+          docker run --rm behemux:ci agent --help
+          docker run --rm behemux:ci ffmpeg -version
       - uses: actions/upload-artifact@v7
         with:
           name: binaries

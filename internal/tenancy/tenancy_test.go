@@ -162,3 +162,28 @@ func TestHandler_OrgAndAPIKeyLifecycle(t *testing.T) {
 		t.Fatalf("revoke key: got %d (%s)", w4.Code, w4.Body.String())
 	}
 }
+func TestKeyAdminBoundary(t *testing.T) {
+	owner, org := uuid.New(), uuid.New()
+	repo := newFakeRepo()
+	repo.members[org] = map[uuid.UUID]Role{owner: RoleOwner}
+	for _, tc := range []struct {
+		scope string
+		bound uuid.UUID
+		want  int
+	}{
+		{"ingest", org, 403}, {"admin", uuid.New(), 403}, {"admin", org, 200},
+	} {
+		r := gin.New()
+		r.GET("/:orgID", func(c *gin.Context) {
+			httpx.SetCallerID(c, owner)
+			httpx.SetOrgID(c, tc.bound)
+			httpx.SetScopes(c, []string{tc.scope})
+			NewHandler(repo).ListAPIKeys(c)
+		})
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/"+org.String(), nil))
+		if w.Code != tc.want {
+			t.Errorf("%v got %d", tc, w.Code)
+		}
+	}
+}

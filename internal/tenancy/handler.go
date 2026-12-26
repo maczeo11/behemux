@@ -29,6 +29,10 @@ func NewHandler(repo Repository) *Handler { return &Handler{repo: repo} }
 
 // CreateOrg handles POST /api/v1/orgs.
 func (h *Handler) CreateOrg(c *gin.Context) {
+	if _, key := c.Get(httpx.ScopesKey); key {
+		httpx.Abort(c, errs.Forbidden("FORBIDDEN", "user identity required to create an organization"))
+		return
+	}
 	callerID, ok := httpx.CallerID(c)
 	if !ok {
 		httpx.Abort(c, errs.Unauthorized("UNAUTHORIZED", "authentication required"))
@@ -146,6 +150,13 @@ func (h *Handler) requireAdmin(c *gin.Context) (uuid.UUID, uuid.UUID, bool) {
 	if err != nil {
 		httpx.Abort(c, errs.Invalid("INVALID_ORG_ID", "org id is not a uuid"))
 		return uuid.Nil, uuid.Nil, false
+	}
+	if _, key := c.Get(httpx.ScopesKey); key {
+		bound, ok := httpx.OrgID(c)
+		if !ok || bound != orgID || !httpx.HasScope(c, "admin") {
+			httpx.Abort(c, errs.Forbidden("FORBIDDEN", "admin key for this organization required"))
+			return uuid.Nil, uuid.Nil, false
+		}
 	}
 	role, member, err := h.repo.GetMembershipRole(c.Request.Context(), orgID, callerID)
 	if err != nil {

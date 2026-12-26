@@ -34,9 +34,11 @@ services:
   # PgBouncer — transaction pooling in front of Postgres.
   # Use POSTGRES_DSN=postgres://behemux:behemux@localhost:6432/behemux?sslmode=disable to route via it.
   pgbouncer:
+    profiles: ["pool"]
     image: edoburu/pgbouncer:1.22.1
     environment:
       DATABASE_URL: "postgres://behemux:behemux@postgres:5432/behemux"
+      LISTEN_PORT: "6432"
       POOL_MODE: "transaction"
       MAX_CLIENT_CONN: "100"
       DEFAULT_POOL_SIZE: "20"

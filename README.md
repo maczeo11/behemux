@@ -69,7 +69,7 @@ Behemux targets small teams that want simple HLS video processing (MPEG-TS today
 
 | Stage | Setup | What changes |
 |---|---|---|
-| **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s or PgBouncer required; Redis rate limiting planned |
+| **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s or PgBouncer required; Redis limits API writes |
 | **2. Bring-your-own VMs** | Same control plane + `behemux-agent` on extra ARM64/AMD64 Linux VMs | Set `BEHEMUX_API_URL` + `BEHEMUX_API_KEY`; agents auto-register over HTTP and use presigned URLs only |
 | **3. Autoscaled pods** | Same `behemux-agent` image in `k3s` + KEDA `ScaledJob`, Azure Container Apps Jobs, or Fly Machines | KEDA reads Postgres `QUEUED` task counts (it does not replace Postgres or NATS) and scales worker pods `0 → N → 0` |
 
@@ -89,9 +89,9 @@ Apply migration 0012 and set a dedicated `METRICS_TOKEN` on the API to enable th
 
 ## Roadmap
 
-- [ ] **Milestone 1 — Remaining controls**. Enforce admin authority on organization management routes, add rate limiting and move PgBouncer behind an optional Compose profile.
+- [x] **Milestone 1 — Controls**. Organization-bound admin keys, shared Redis write limits and an optional PgBouncer profile.
 - [x] **Milestone 2 — Distributed HLS**. Upload, probe, parallel rendition tasks, recoverable assembly, video status and authenticated playback. Direct mode remains available for compatibility.
-- [ ] **Milestone 3 — Pod readiness, CI & integration tests:** `SIGTERM` drain, live `free_ram_mb` heartbeats, `--idle-exit` mode, stale-worker reaper, multi-arch `Dockerfile` (`linux/amd64`, `linux/arm64` + FFmpeg), pin `golangci-lint` version + `arm64` cross-build + Dockerized integration tests in CI (Postgres + NATS JetStream + MinIO).
+- [x] **Milestone 3 — Worker lifecycle and CI**. Bounded SIGTERM drain, Linux memory telemetry, idle exit, stale worker cleanup, multi-architecture Dockerfile, ARM64 cross-build and integration tests with PostgreSQL, Redis, MinIO and JetStream.
 - [ ] **Milestone 4 — VM benchmarks:** deploy across ARM64/AMD64 Azure VMs and record measured encode times, failover reclaim latency, and RAM footprint.
 
 ## Running locally
@@ -100,13 +100,19 @@ Requires Go 1.26+, Docker, and FFmpeg/ffprobe. Run each service in a separate te
 
 ```bash
 cp .env.example .env
-make up              # postgres, pgbouncer, redis, nats, minio
+make up              # postgres, redis, nats, minio
 make migrate         # apply schema (0001-0012)
 
 make run-api
 make run-dispatcher
 make run-agent       # export BEHEMUX_API_URL and BEHEMUX_API_KEY first
 ```
+
+## Agent lifecycle
+
+Run `go run ./cmd/agent --idle-exit=10m --drain-timeout=2m` to stop after ten minutes without a claim. Idle exit defaults to disabled. SIGTERM stops polling and allows an active task up to two minutes by default. Allow another three seconds for the final offline heartbeat. The API marks workers offline after 45 seconds without a heartbeat on a five-second maintenance tick. Task ownership still follows the lease.
+
+Linux reports available memory from /proc/meminfo capped by cgroup v2 headroom. Other systems use the configured code defaults. Build with `docker buildx build --platform linux/amd64,linux/arm64 .`. The non-root image defaults to the agent and includes all five commands and FFmpeg. Enable optional pooling with `docker compose -f deploy/docker-compose.yml --profile pool up -d pgbouncer` and select port 6432 in the DSN.
 
 ## Make targets
 

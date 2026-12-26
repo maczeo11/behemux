@@ -133,7 +133,7 @@ func main() {
 	requireAuth := RequireAuth()
 
 	api := r.Group("/api/v1")
-	api.Use(authMW)
+	api.Use(rateLimit(rdb, 240), authMW)
 	{
 		if cfg.Auth.FirebaseProjectID != "" {
 			api.POST("/auth/firebase", HandleFirebaseAuth(pg, cfg.JWT.AccessSecret, NewFirebaseVerifier(cfg.Auth.FirebaseProjectID)))
