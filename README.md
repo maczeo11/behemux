@@ -96,7 +96,7 @@ Apply migration 0012 and set a dedicated `METRICS_TOKEN` on the API to enable th
 
 ## Running locally
 
-Requires Go 1.26+, Docker, and FFmpeg/ffprobe. Run each service in a separate terminal. Use upload and worker keys from the same organization. Agents read exported environment variables.
+Requires Go 1.26.12 or newer, Docker, and FFmpeg/ffprobe. Use the latest security patch for your Go release series. Run each service in a separate terminal. Use upload and worker keys from the same organization. Agents read exported environment variables.
 
 ```bash
 cp .env.example .env
@@ -132,9 +132,16 @@ Linux reports available memory from /proc/meminfo capped by cgroup v2 headroom. 
 | `make bench-recovery` | Measure an abandoned rendition using a real 60-second lease |
 | `make test-int` | Run integration tests (migrated test PostgreSQL, `nats-server`, `ffmpeg` and `ffprobe` on PATH) |
 | `make lint` | Run `golangci-lint` |
+| `make vuln` | Check Go call paths including tests built with the integration tag |
 | `make sample` | Run a local ABR HLS transcode on `testdata/sample_360p.mp4` |
 
 API endpoints are documented in [docs/API.md](docs/API.md).
+
+## Go vulnerability checks
+
+The CI security job runs `make vuln` on pushes and pull requests to main. Without Make, use `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test -tags=integration ./...`. This analyzes code without starting the integration services. The scanner version is pinned separately from application dependencies and queries the current [Go vulnerability database](https://vuln.go.dev/).
+
+When a finding blocks the build, follow the reported call path and compare **Found in** with **Fixed in**. Update the affected module or the Go toolchain for standard library findings. Run `go mod tidy`, `make vuln` and the tests again. Module-only warnings can refer to packages the program never uses. The default scan blocks on reachable findings or scanner errors. Results depend on the Go version, build tags, OS and architecture.
 
 ## Project layout
 

@@ -43,6 +43,10 @@ test:           ## unit tests, no docker (no race detector - see test-race)
 test-race:      ## unit tests WITH the race detector, via docker
 	docker run --rm -v "$(CURDIR):/src" -w /src golang:1.26 go test ./... -short -race -count=1
 
+.PHONY: vuln
+vuln:           ## check reachable vulnerabilities in production and integration code
+	go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test -tags=integration ./...
+
 test-int:       ## requires migrated test PostgreSQL and nats-server on PATH
 	go test -tags=integration -count=1 ./...
 
