@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/banner.svg" width="100%" alt="Behemux — distributed video transcoding in Go"></h1>
+<h1 align="center">Behemux</h1>
 
 <p align="center">
   <a href="https://github.com/maczeo11/behemux/actions/workflows/ci.yml"><img src="https://github.com/maczeo11/behemux/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
