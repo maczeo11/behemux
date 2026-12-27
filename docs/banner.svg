@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 260" width="1200" height="260">
+  <title>Behemux — distributed video transcoding in Go</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35"><stop stop-color="#081323"/><stop offset="1" stop-color="#192447"/></linearGradient>
+    <linearGradient id="line"><stop stop-color="#45f1da"/><stop offset="1" stop-color="#999aff"/></linearGradient>
+    <pattern id="grid" width="20" height="20" patternUnits="userSpaceOnUse"><circle cx="10" cy="10" r="1" fill="#aacaff" opacity=".15"/></pattern>
+  </defs>
+  <rect width="1200" height="260" rx="20" fill="url(#bg)"/>
+  <rect width="1200" height="260" rx="20" fill="url(#grid)"/>
+  <g font-family="Segoe UI,Arial,sans-serif">
+    <path d="M66 75L158 130 66 185Z" stroke="url(#line)" stroke-width="13" stroke-linejoin="round" fill="none"/>
+    <path d="M47 104V156" stroke="#45f1da" stroke-width="10" stroke-linecap="round"/>
+    <text x="193" y="138" font-size="82" font-weight="700" letter-spacing="-3" fill="#f5faff">Behemux</text>
+    <text x="198" y="182" font-size="24" fill="#bed1ed">Distributed video transcoding in Go</text>
+    <path d="M674 130H956 M740 130C834 130 795 52 893 52H956 M740 130C834 130 795 208 893 208H956" stroke="url(#line)" stroke-width="3" fill="none"/>
+    <circle cx="674" cy="130" r="22" fill="#133c4b" stroke="#45f1da" stroke-width="2"/>
+    <path d="M669 121L683 130 669 139Z" fill="#45f1da"/>
+    <g transform="translate(956 52)" fill="#60efdc">
+      <rect y="-27" width="94" height="54" rx="8" fill="#0b162d" stroke="currentColor" color="#60efdc"/>
+      <path d="M15 -5v10m8 -15v20m8 -28v36m8 -26v16m8 -20v24m8 -17v10m8 -20v30m8 -25v20m8 -14v8" stroke="#60efdc" stroke-width="4" stroke-linecap="round"/>
+      <text x="114" y="7" font-size="20" font-weight="600">1080p</text>
+    </g>
+    <g transform="translate(956 130)" fill="#7acaff">
+      <rect y="-27" width="94" height="54" rx="8" fill="#0b162d" stroke="currentColor" color="#7acaff"/>
+      <path d="M15 -5v10m8 -15v20m8 -28v36m8 -26v16m8 -20v24m8 -17v10m8 -20v30m8 -25v20m8 -14v8" stroke="#7acaff" stroke-width="4" stroke-linecap="round"/>
+      <text x="114" y="7" font-size="20" font-weight="600">720p</text>
+    </g>
+    <g transform="translate(956 208)" fill="#b4a4ff">
+      <rect y="-27" width="94" height="54" rx="8" fill="#0b162d" stroke="currentColor" color="#b4a4ff"/>
+      <path d="M15 -5v10m8 -15v20m8 -28v36m8 -26v16m8 -20v24m8 -17v10m8 -20v30m8 -25v20m8 -14v8" stroke="#b4a4ff" stroke-width="4" stroke-linecap="round"/>
+      <text x="114" y="7" font-size="20" font-weight="600">480p</text>
+    </g>
+  </g>
+</svg>

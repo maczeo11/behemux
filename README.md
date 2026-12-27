@@ -1,22 +1,77 @@
-# Behemux
+<h1 align="center"><img src="docs/banner.svg" width="100%" alt="Behemux — distributed video transcoding in Go"></h1>
 
-[![CI](https://github.com/maczeo11/behemux/actions/workflows/ci.yml/badge.svg)](https://github.com/maczeo11/behemux/actions/workflows/ci.yml)
-[![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+<p align="center">
+  <a href="https://github.com/maczeo11/behemux/actions/workflows/ci.yml"><img src="https://github.com/maczeo11/behemux/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI on main"></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.26.12%2B-007D9C?logo=go&amp;logoColor=white" alt="Go 1.26.12+"></a>
+  <a href="docs/JETSTREAM.md"><img src="https://img.shields.io/badge/NATS-JetStream-5046A6" alt="NATS JetStream"></a>
+  <a href="docs/AGENT_PIPELINE.md"><img src="https://img.shields.io/badge/FFmpeg-HLS-16775A?logo=ffmpeg&amp;logoColor=white" alt="FFmpeg HLS"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-345784" alt="Apache 2.0 license"></a>
+</p>
 
-Self-hosted video processing and ABR transcoding service in Go, built with PostgreSQL, Redis, NATS JetStream, MinIO/S3, and FFmpeg.
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="docs/API.md">API reference</a> ·
+  <a href="#documentation">Guides</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
 
-[Infrastructure roles, JetStream reliability review and scaling plan](docs/ARCHITECTURE.md)
+**Behemux turns a single video upload into an adaptive HLS stream you can host yourself.** FFmpeg agents encode multiple resolutions in parallel. The player can switch quality as bandwidth changes.
 
-[Database relationship map and migration walkthrough](docs/DATABASE.md)
+- **Direct media transfer** — Clients and agents exchange video with MinIO or S3 through signed URLs. The Go API handles authorization and playlists.
+- **Recoverable work** — JetStream delivers notifications. PostgreSQL tracks task ownership so another agent can retry an interrupted resolution without repeating completed ones.
+- **Horizontal scaling** — Start with one agent. Add ARM64 or AMD64 machines using a worker key, without distributing database or storage credentials.
 
-[Distributed agent walkthrough and recovery tests](docs/AGENT_PIPELINE.md)
+## Quick start
 
-[Pipeline metrics and benchmark guide](docs/OBSERVABILITY.md) · [Interactive benchmark report](docs/benchmarks/pipeline.html)
+For a fresh local install, use Go 1.26.12 or newer, Make, Docker Compose, FFmpeg with libx264 and WebP support, and ffprobe. For an existing installation, read the [upgrade notes](docs/JETSTREAM.md) first.
 
-## How it works
+**1. Start the dependencies**
 
-Five binaries share a common `internal/` codebase:
+```bash
+git clone https://github.com/maczeo11/behemux.git
+cd behemux
+cp .env.example .env
+```
+
+Configure database, storage and authentication settings in `.env`. Keep `TRANSCODE_MODE=agent` and make sure agents and players can reach `S3_PUBLIC_ENDPOINT`.
+
+```bash
+make up              # PostgreSQL, Redis, NATS JetStream and MinIO
+make migrate         # Apply the database schema
+```
+
+**2. Start the API and dispatcher**
+
+Run `make run-api` and `make run-dispatcher` in separate terminals. Use the [organization API](docs/API.md) to create two keys in the same organization. Give the agent `worker` scope and the media client `ingest` and `playback` scopes.
+
+**3. Connect an agent**
+
+In a third terminal, export the worker key as `BEHEMUX_API_KEY`. The agent reads its configuration from the shell environment.
+
+```bash
+export BEHEMUX_API_URL=http://localhost:8080
+make run-agent
+```
+
+**4. Verify playback**
+
+Follow the [sample upload walkthrough](docs/AGENT_PIPELINE.md#run-the-example) with the media key. The included six-second clip should reach `READY` and return a master playlist with **360p and 240p** renditions.
+
+## Documentation
+
+| Guide | What you'll learn |
+| --- | --- |
+| [System design](docs/ARCHITECTURE.md) | How the services divide work and where to scale |
+| [Database](docs/DATABASE.md) | How entities relate and why each migration exists |
+| [Agent pipeline](docs/AGENT_PIPELINE.md) | How to trace an upload and test worker recovery |
+| [JetStream](docs/JETSTREAM.md) | How to upgrade the broker and run a failover drill |
+| [Observability](docs/OBSERVABILITY.md) | How to measure throughput, queue latency, utilization and recovery |
+| [Benchmark report](docs/benchmarks/pipeline.html) | Download and open the HTML file locally to explore the results |
+
+## Architecture
+
+Five binaries share the packages in `internal/`.
 
 - **`api`** — HTTP server handling auth, organizations/API keys, presigned uploads, HLS playback playlists, and worker gateway endpoints
 - **`agent`** — Standalone worker (`behemux-agent`) that registers over HTTP, probes host CPU/arch/encoders, and runs FFmpeg using presigned URLs without holding DB or S3 credentials
@@ -54,7 +109,7 @@ flowchart LR
 
 > New uploads default to `TRANSCODE_MODE=agent`. Run the API, dispatcher and HTTP agents. Set `TRANSCODE_MODE=direct` on the API to schedule new jobs for `cmd/transcoder`. Upgrade old agents and direct workers before enabling distributed uploads.
 
-## What's interesting about it
+## Implementation details
 
 - **Video bytes never touch the Go API.** Uploads use presigned S3 PUT URLs (`500 MB` cap verified server-side via `Stat`). HLS playlists (`/videos/:id/master.m3u8` and `variants/:rung/index.m3u8`) stay behind auth with `Cache-Control: no-store`, rewriting segment filenames into 10-minute presigned GET URLs.
 - **GOP-aligned ABR transcoding (`internal/media/transcode`).** Inputs are validated with `ffprobe` (codec allowlist, rotation-aware display dimensions, container/MIME check), encoded downward only (`LadderFor` never upscales), rounded to even widths (`force_divisible_by=2`), and pinned to `24 fps`, `48`-frame GOP, `-sc_threshold 0`, and `6s` independent segments. `master.m3u8` uploads last as an atomic commit.
@@ -71,7 +126,7 @@ Behemux targets small teams that want simple HLS video processing (MPEG-TS today
 |---|---|---|
 | **1. Single box** | `postgres` + `nats` + MinIO/S3 + `api` + `dispatcher` + 1 `behemux-agent` | `docker compose up` — no K8s or PgBouncer required; Redis limits API writes |
 | **2. Bring-your-own VMs** | Same control plane + `behemux-agent` on extra ARM64/AMD64 Linux VMs | Set `BEHEMUX_API_URL` + `BEHEMUX_API_KEY`; agents auto-register over HTTP and use presigned URLs only |
-| **3. Autoscaled pods** | Same `behemux-agent` image in `k3s` + KEDA `ScaledJob`, Azure Container Apps Jobs, or Fly Machines | KEDA reads Postgres `QUEUED` task counts (it does not replace Postgres or NATS) and scales worker pods `0 → N → 0` |
+| **3. Autoscaled pods (proposed)** | Same `behemux-agent` image in `k3s` + KEDA `ScaledJob`, Azure Container Apps Jobs, or Fly Machines | KEDA reads Postgres `QUEUED` task counts (it does not replace Postgres or NATS) and scales worker pods `0 → N → 0` |
 
 **Not built for:** multi-region ingest, GPU/ASIC fleet scheduling, frame-level chunked encoding, live streaming, or DRM. Outputs are standard HLS in S3-compatible storage and events flow through standalone NATS JetStream, so teams can migrate out cleanly if they outgrow it.
 
@@ -93,20 +148,6 @@ Apply migration 0012 and set a dedicated `METRICS_TOKEN` on the API to enable th
 - [x] **Milestone 2 — Distributed HLS**. Upload, probe, parallel rendition tasks, recoverable assembly, video status and authenticated playback. Direct mode remains available for compatibility.
 - [x] **Milestone 3 — Worker lifecycle and CI**. Bounded SIGTERM drain, Linux memory telemetry, idle exit, stale worker cleanup, multi-architecture Dockerfile, ARM64 cross-build and integration tests with PostgreSQL, Redis, MinIO and JetStream.
 - [ ] **Milestone 4 — VM benchmarks:** deploy across ARM64/AMD64 Azure VMs and record measured encode times, failover reclaim latency, and RAM footprint.
-
-## Running locally
-
-Requires Go 1.26.12 or newer, Docker, and FFmpeg/ffprobe. Use the latest security patch for your Go release series. Run each service in a separate terminal. Use upload and worker keys from the same organization. Agents read exported environment variables.
-
-```bash
-cp .env.example .env
-make up              # postgres, redis, nats, minio
-make migrate         # apply schema (0001-0012)
-
-make run-api
-make run-dispatcher
-make run-agent       # export BEHEMUX_API_URL and BEHEMUX_API_KEY first
-```
 
 ## Agent lifecycle
 
