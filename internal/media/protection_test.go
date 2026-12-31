@@ -29,6 +29,28 @@ func (s *testSegments) PresignPublicGet(_ context.Context, key string, _ time.Du
 	return s.origin + "/" + key + "?sig=test", nil
 }
 
+func TestSessionCookieTransport(t *testing.T) {
+	for _, tc := range []struct {
+		scheme             string
+		production, secure bool
+	}{
+		{"http", true, true}, {"https", false, true}, {"http", false, false},
+	} {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, tc.scheme+"://localhost/", nil)
+		h := NewPlaybackHandler(nil)
+		h.EnableEncryption(bytes.Repeat([]byte{1}, 32), tc.production)
+		h.issue(c, readyAsset())
+		res := w.Result()
+		cookies := res.Cookies()
+		res.Body.Close()
+		if len(cookies) != 1 || cookies[0].Secure != tc.secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+			t.Errorf("incorrect playback cookie flags for %+v", tc)
+		}
+	}
+}
+
 // Exercise the actual FFmpeg muxer, authenticated HTTP handlers and HLS
 // demuxer. Only the object store and upstream identity are fixtures.
 func TestEncryptedPlayback(t *testing.T) {
@@ -151,7 +173,12 @@ func TestEncryptedPlayback(t *testing.T) {
 	// Test credentials only, served over a loopback test socket.
 	server := httptest.NewServer(r)
 	segments.origin = server.URL
-	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-headers", "Authorization: owner\r\n", "-cookies", sessionCookie+"="+cookie.Value+"; path=/api/v1/videos/; domain=127.0.0.1;", "-i", server.URL+base+variant+"index.m3u8", "-map", "0:v:0", "-f", "null", "-")
+	// Explicit headers avoid version-specific FFmpeg cookie matching on IP
+	// literals. This fixture serves all requests on the same loopback origin.
+	headers := "Authorization: owner\r\nCookie: " + sessionCookie + "=" + cookie.Value + "\r\n"
+	cmd := exec.CommandContext(t.Context(), "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+		"-headers", headers, "-i", server.URL+base+variant+"index.m3u8",
+		"-map", "0:v:0", "-f", "null", "-")
 	out, err := cmd.CombinedOutput()
 	server.Close()
 	if err != nil {

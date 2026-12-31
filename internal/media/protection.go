@@ -42,19 +42,15 @@ func (h *PlaybackHandler) issue(c *gin.Context, a *PlaybackAsset) {
 	expires := time.Now().Add(sessionLifetime)
 	payload := strconv.FormatInt(expires.Unix(), 10) + "." + uuid.NewString()
 	value := payload + "." + hex.EncodeToString(h.signature(c, a, payload))
-	cookie := &http.Cookie{
+	cookie := &http.Cookie{ //nolint:gosec // G124: plain HTTP is limited to development. Production always sets Secure.
 		Name:     sessionCookie,
 		Value:    value,
 		Path:     "/api/v1/videos/" + a.ID.String() + "/",
 		Expires:  expires,
 		MaxAge:   int(sessionLifetime.Seconds()),
 		HttpOnly: true,
-		Secure:   true,
+		Secure:   h.secure || c.Request.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
-	}
-	// Only plain HTTP development servers need cookies without Secure.
-	if !h.secure && c.Request.TLS == nil {
-		cookie.Secure = false
 	}
 	http.SetCookie(c.Writer, cookie)
 }
