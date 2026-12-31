@@ -171,8 +171,10 @@ func TestEncryptedPlayback(t *testing.T) {
 		t.Fatal("ciphertext decoded as plaintext")
 	}
 	// Test credentials only, served over a loopback test socket.
-	server := httptest.NewServer(r)
-	segments.origin = server.URL
+	// Publish the fixture URL before the HTTP goroutine can read it.
+	server := httptest.NewUnstartedServer(r)
+	segments.origin = "http://" + server.Listener.Addr().String()
+	server.Start()
 	// Explicit headers avoid version-specific FFmpeg cookie matching on IP
 	// literals. This fixture serves all requests on the same loopback origin.
 	headers := "Authorization: owner\r\nCookie: " + sessionCookie + "=" + cookie.Value + "\r\n"
