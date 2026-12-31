@@ -34,7 +34,7 @@ func (h *PlaybackHandler) signature(c *gin.Context, a *PlaybackAsset, payload st
 	caller, _ := httpx.CallerID(c)
 	org, scoped := httpx.OrgID(c)
 	mac := hmac.New(sha256.New, h.master)
-	fmt.Fprintf(mac, "behemux/session/v1/%s/%t/%s/%s/%d/%s", caller, scoped, org, a.ID, a.PipelineVersion, payload)
+	_, _ = fmt.Fprintf(mac, "behemux/session/v1/%s/%t/%s/%s/%d/%s", caller, scoped, org, a.ID, a.PipelineVersion, payload)
 	return mac.Sum(nil)
 }
 
@@ -42,10 +42,21 @@ func (h *PlaybackHandler) issue(c *gin.Context, a *PlaybackAsset) {
 	expires := time.Now().Add(sessionLifetime)
 	payload := strconv.FormatInt(expires.Unix(), 10) + "." + uuid.NewString()
 	value := payload + "." + hex.EncodeToString(h.signature(c, a, payload))
-	http.SetCookie(c.Writer, &http.Cookie{
-		Name: sessionCookie, Value: value, Path: "/api/v1/videos/" + a.ID.String() + "/",
-		Expires: expires, MaxAge: int(sessionLifetime.Seconds()), HttpOnly: true, Secure: h.secure || c.Request.TLS != nil, SameSite: http.SameSiteStrictMode,
-	})
+	cookie := &http.Cookie{
+		Name:     sessionCookie,
+		Value:    value,
+		Path:     "/api/v1/videos/" + a.ID.String() + "/",
+		Expires:  expires,
+		MaxAge:   int(sessionLifetime.Seconds()),
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteStrictMode,
+	}
+	// Only plain HTTP development servers need cookies without Secure.
+	if !h.secure && c.Request.TLS == nil {
+		cookie.Secure = false
+	}
+	http.SetCookie(c.Writer, cookie)
 }
 
 func (h *PlaybackHandler) validSession(c *gin.Context, a *PlaybackAsset) bool {
@@ -68,35 +79,33 @@ func (h *PlaybackHandler) validSession(c *gin.Context, a *PlaybackAsset) bool {
 // Session explicitly starts or renews the same cookie issued by Master.
 func (h *PlaybackHandler) Session(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
-	if !requirePlaybackCaller(c) {
-		return
-	}
 	a, ok := h.loadReadyAsset(c)
 	if !ok {
 		return
 	}
 	h.issue(c, a)
-	c.JSON(http.StatusCreated, gin.H{"expires_in": int(sessionLifetime.Seconds()), "master_url": "/api/v1/videos/" + a.ID.String() + "/master.m3u8"})
+	c.JSON(http.StatusCreated, gin.H{
+		"expires_in": int(sessionLifetime.Seconds()),
+		"master_url": masterURL(a),
+	})
 }
 
-func protectedVariant(c *gin.Context, raw []byte) (string, bool) {
-	key, err := transcode.PlaylistKey(raw)
-	if err != nil {
-		_ = c.Error(err)
-		return "", false
-	}
-	return key, true
+type playbackVariant struct {
+	object   string
+	playlist []byte
+	keyFile  string
 }
 
-func (h *PlaybackHandler) variantObject(c *gin.Context, a *PlaybackAsset) (string, []byte, bool) {
+// loadVariant applies the same session and manifest checks to playlist and key requests.
+func (h *PlaybackHandler) loadVariant(c *gin.Context, a *PlaybackAsset) (*playbackVariant, bool) {
 	if len(h.master) > 0 && !h.validSession(c, a) {
 		httpx.Abort(c, errs.Unauthorized("PLAYBACK_SESSION_REQUIRED", "start or renew playback"))
-		return "", nil, false
+		return nil, false
 	}
 	rung := c.Param("rung")
 	if !rungNamePattern.MatchString(rung) {
 		httpx.Abort(c, errs.Invalid("INVALID_RUNG", "unknown rendition"))
-		return "", nil, false
+		return nil, false
 	}
 	for _, r := range a.Rungs {
 		if r.Name != rung || r.Key == "" {
@@ -105,12 +114,20 @@ func (h *PlaybackHandler) variantObject(c *gin.Context, a *PlaybackAsset) (strin
 		raw, err := readPlaylist(c.Request.Context(), h.store, r.Key)
 		if err != nil {
 			_ = c.Error(err)
-			return "", nil, false
+			return nil, false
 		}
-		return r.Key, raw, true
+		v := &playbackVariant{object: r.Key, playlist: raw}
+		if len(h.master) > 0 {
+			v.keyFile, err = transcode.PlaylistKey(raw)
+			if err != nil {
+				_ = c.Error(err)
+				return nil, false
+			}
+		}
+		return v, true
 	}
 	httpx.Abort(c, errs.NotFound("RENDITION_NOT_FOUND", "rendition not found"))
-	return "", nil, false
+	return nil, false
 }
 
 // Key resolves the winning rendition from the database, never from a
@@ -118,9 +135,6 @@ func (h *PlaybackHandler) variantObject(c *gin.Context, a *PlaybackAsset) (strin
 func (h *PlaybackHandler) Key(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	c.Header("X-Content-Type-Options", "nosniff")
-	if !requirePlaybackCaller(c) {
-		return
-	}
 	a, ok := h.loadReadyAsset(c)
 	if !ok {
 		return
@@ -129,18 +143,14 @@ func (h *PlaybackHandler) Key(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
-	object, raw, ok := h.variantObject(c, a)
+	variant, ok := h.loadVariant(c, a)
 	if !ok {
 		return
 	}
-	key, ok := protectedVariant(c, raw)
-	if !ok {
-		return
-	}
-	if key != c.Param("key") {
+	if variant.keyFile != c.Param("key") {
 		httpx.Abort(c, errs.NotFound("KEY_NOT_FOUND", "unknown rendition key"))
 		return
 	}
-	secret := transcode.RenditionSecret(h.master, path.Dir(object))
-	c.Data(http.StatusOK, "application/octet-stream", transcode.ContentKey(secret, strings.TrimSuffix(key, ".bin")))
+	secret := transcode.RenditionSecret(h.master, path.Dir(variant.object))
+	c.Data(http.StatusOK, "application/octet-stream", transcode.ContentKey(secret, strings.TrimSuffix(variant.keyFile, ".bin")))
 }

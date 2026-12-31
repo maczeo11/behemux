@@ -119,10 +119,14 @@ sequenceDiagram
     A->>DB: Commit READY
 
     C->>A: GET /api/v1/videos/:id/master.m3u8
-    A-->>C: master.m3u8 (no-store)
+    A-->>C: master.m3u8 and playback cookie when protected
     C->>A: GET /api/v1/videos/:id/variants/:rung/index.m3u8
     A-->>C: Rewritten playlist (10m presigned GET segment URLs)
-    C->>S3: GET .ts segments
+    opt AES-128 enabled
+        C->>A: GET relative key URI with session and authentication
+        A-->>C: 16-byte key (private, no-store)
+    end
+    C->>S3: GET .ts segments using signed URLs only
 ```
 
 ### `POST /api/v1/uploads` *(Auth required)*
@@ -158,7 +162,16 @@ Returns `asset_id`, `status`, and `progress` from 0 to 1. A READY video includes
 Returns the rewritten HLS master playlist (`Cache-Control: no-store`) pointing variants to `variants/<rung>/index.m3u8`.
 
 ### `GET /api/v1/videos/:id/variants/:rung/index.m3u8` *(Auth required)*
-Returns the variant playlist (`Cache-Control: no-store`) with `.ts` segment lines rewritten to 10-minute presigned GET URLs.
+Returns the variant playlist with 10-minute signed storage URLs and `Cache-Control: no-store`. In protected mode, retain the cookie from the master or session endpoint and send it alongside normal authentication.
+
+### Protected playback
+
+| Request under `/api/v1/videos/:id/` | Result |
+|---|---|
+| `POST playback-sessions` | Creates or renews a 15-minute session. Send a bearer credential. A 201 response includes `master_url`, `expires_in` and a video-scoped `bm_playback` cookie. |
+| `GET variants/:rung/keys/:key` | Returns 16 binary bytes for the winning rendition. Resolve the relative URI from the variant. Send both the session cookie and the same playback identity. |
+
+A missing or expired session returns 401. Renew it and reload the variant to refresh storage signatures. Insufficient playback scope returns 403. An unknown rendition, wrong key identifier or inaccessible asset returns 404. Never send Behemux credentials to the storage origin.
 
 ---
 

@@ -68,9 +68,6 @@ func NewPlaybackHandler(store PlaybackStore) *PlaybackHandler {
 // every subsequent playlist fetch also passes auth; segments are signed later
 // at the variant level, keeping each presigned URL as short-lived as possible.
 func (h *PlaybackHandler) Master(c *gin.Context) {
-	if !requirePlaybackCaller(c) {
-		return
-	}
 	asset, ok := h.loadReadyAsset(c)
 	if !ok {
 		return
@@ -96,30 +93,23 @@ func (h *PlaybackHandler) Master(c *gin.Context) {
 // The stored variant references bare segment filenames; each is replaced with
 // a short-lived presigned URL so the bucket can stay private.
 func (h *PlaybackHandler) Variant(c *gin.Context) {
-	if !requirePlaybackCaller(c) {
-		return
-	}
 	asset, ok := h.loadReadyAsset(c)
 	if !ok {
 		return
 	}
 	rung := c.Param("rung")
-	rungKey, raw, ok := h.variantObject(c, asset)
+	variant, ok := h.loadVariant(c, asset)
 	if !ok {
 		return
 	}
-	if len(h.master) > 0 {
-		if _, ok := protectedVariant(c, raw); !ok {
-			return
-		}
-	}
+	rungKey := variant.object
 	// Resolve segments within the winning attempt. Legacy playlists use the rung directory.
 	dir := rung
 	base := transcode.RenditionPrefix(asset.ID.String(), asset.PipelineVersion, rung)
 	if attempt := path.Base(path.Dir(rungKey)); strings.HasPrefix(attempt, "attempt-") && path.Dir(path.Dir(rungKey)) == base {
 		dir = path.Join(rung, attempt)
 	}
-	out, err := transcode.RewriteVariantPlaylist(raw, asset.ID.String(), asset.PipelineVersion, dir, playbackPresigner{
+	out, err := transcode.RewriteVariantPlaylist(variant.playlist, asset.ID.String(), asset.PipelineVersion, dir, playbackPresigner{
 		ctx:   c.Request.Context(),
 		store: h.store,
 		ttl:   h.segmentTTL,
@@ -161,21 +151,23 @@ func (h *PlaybackHandler) loadReadyAsset(c *gin.Context) (*PlaybackAsset, bool) 
 
 // Status returns the current pipeline state without disclosing private object keys.
 func (h *PlaybackHandler) Status(c *gin.Context) {
-	if !requirePlaybackCaller(c) {
-		return
-	}
 	a, ok := h.loadAsset(c)
 	if !ok {
 		return
 	}
 	data := gin.H{"asset_id": a.ID, "status": a.Status, "progress": a.Progress}
 	if a.Status == "READY" {
-		data["master_url"] = "/api/v1/videos/" + a.ID.String() + "/master.m3u8"
+		data["master_url"] = masterURL(a)
 	}
 	httpx.OK(c, data)
 }
 
+func masterURL(a *PlaybackAsset) string { return "/api/v1/videos/" + a.ID.String() + "/master.m3u8" }
+
 func (h *PlaybackHandler) loadAsset(c *gin.Context) (*PlaybackAsset, bool) {
+	if !requirePlaybackCaller(c) {
+		return nil, false
+	}
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		httpx.Abort(c, errs.Invalid("INVALID_ID", "asset id is not a uuid"))

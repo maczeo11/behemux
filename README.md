@@ -60,10 +60,9 @@ Follow the [sample upload walkthrough](docs/AGENT_PIPELINE.md#run-the-example) w
 
 ## Documentation
 
-[Encrypted HLS and worker walkthrough](docs/ENCRYPTED_HLS.md) covers production TLS, keys, playback sessions and upgrades.
-
 | Guide | What you'll learn |
 | --- | --- |
+| [Protected playback](docs/ENCRYPTED_HLS.md) | Follow one MP4 through FFmpeg, configure HTTPS and enable AES-128 sessions |
 | [System design](docs/ARCHITECTURE.md) | How the services divide work and where to scale |
 | [Database](docs/DATABASE.md) | How entities relate and why each migration exists |
 | [Agent pipeline](docs/AGENT_PIPELINE.md) | How to trace an upload and test worker recovery |

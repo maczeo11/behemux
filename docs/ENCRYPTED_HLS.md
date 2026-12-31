@@ -1,12 +1,32 @@
 # From MP4 to encrypted HLS
 
+A copied segment needs its content key to play. The player fetches media from private storage and obtains keys from Behemux. Authorized viewers can retain both. Use DRM if your licensing requirements call for a protected decoder.
+
+```mermaid
+flowchart LR
+    Source[MP4] --> Agent[FFmpeg agent]
+    Agent -->|Encrypted segments| Storage[(Private storage)]
+    Agent -->|Variant playlist| Storage
+    API[Behemux API] -->|Attempt secret| Agent
+    Player -->|Identity and session| API
+    API -->|Playlist and authorized key| Player
+    Storage -->|Signed segment requests| Player
+```
+
 ## Configure once
+
+| Component | Production configuration |
+| --- | --- |
+| API | Set `HTTP_HOST=127.0.0.1` behind [Caddy](../deploy/Caddyfile). Disable demo login and replace development credentials. |
+| API and direct transcoder | Share a dedicated `HLS_MASTER_KEY`. Configure HTTPS for both `S3_ENDPOINT` and `S3_PUBLIC_ENDPOINT`. |
+| Remote agent | Set `BEHEMUX_API_URL` to the HTTPS API and provide a worker credential. |
+| All processes | Set `APP_ENV=production` explicitly. |
 
 Generate 32 random bytes with `openssl rand -hex 32`. Store the 64 hex characters securely as HLS_MASTER_KEY. Every API replica and trusted direct transcoder must use the same value. Never give it to agents. A private untracked .env works locally. Empty keeps legacy clear development mode.
 
 **Upgrade carefully.** Drain old jobs and upgrade encoders together. Protected mode refuses legacy clear variants. Re-encode old videos from their originals before switching viewers. Back up the master separately. Losing or replacing it makes existing encrypted media unreadable. There is no automatic key rotation.
 
-Set APP_ENV=production on every process including agents. Bind the API to HTTP_HOST=127.0.0.1 behind [local Caddy](../deploy/Caddyfile). The local proxy must overwrite X-Forwarded-Proto. Trust only local processes and route metrics and health checks through the proxy. Use HTTPS origins for S3_ENDPOINT, S3_PUBLIC_ENDPOINT and BEHEMUX_API_URL. Disable demo login and replace development credentials.
+The proxy must overwrite `X-Forwarded-Proto`. Keep untrusted processes off the proxy host and route health checks and metrics through the proxy.
 
 ## Trace one worker
 
@@ -40,6 +60,15 @@ All paths below are relative to /api/v1/videos/{id}/. Use normal playback authen
 - Renew the session and reload the variant before ten-minute storage URLs expire, including after long pauses. The server cannot refresh a playlist already held by a VOD player.
 
 Session signatures use a separate HMAC context from media secrets. There is no per-session revocation list. Revoking an API key blocks new authenticated requests but cannot recall keys or signatures already delivered. An authorized viewer can retain keys and media. AES HLS is not DRM. Trust workers with originals and rendition secrets. Secure originals, posters, playlists and infrastructure separately.
+
+## Troubleshooting
+
+| Symptom | Check first |
+| --- | --- |
+| Master loads but the variant returns 401 | Keep the cookie from the master response. Send it with the original playback credential on the same site. |
+| Key endpoint returns 404 | Reload the variant. Use its relative key URI and confirm the asset belongs to the caller. |
+| Storage returns 403 after a pause | Reload the variant for fresh signatures. Renew an expired session first. |
+| Playback breaks after a rollout | Confirm the original master secret is available on every API replica and that the asset was encoded with protection enabled. |
 
 ## Verify
 
