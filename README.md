@@ -60,6 +60,8 @@ Follow the [sample upload walkthrough](docs/AGENT_PIPELINE.md#run-the-example) w
 
 ## Documentation
 
+[Encrypted HLS and worker walkthrough](docs/ENCRYPTED_HLS.md) covers production TLS, keys, playback sessions and upgrades.
+
 | Guide | What you'll learn |
 | --- | --- |
 | [System design](docs/ARCHITECTURE.md) | How the services divide work and where to scale |

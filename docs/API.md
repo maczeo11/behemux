@@ -4,6 +4,8 @@ Base URL: `http://localhost:8080` (default)
 
 ## Authentication
 
+See [playback sessions and authenticated HLS key delivery](ENCRYPTED_HLS.md#play-a-video) for protected streams.
+
 Routes under `/api/v1` accept:
 - **User JWT:** `Authorization: Bearer <jwt>` (or `bm_at` cookie for `GET` / `HEAD` HLS playback)
 - **Scoped API Key:** `Authorization: Bearer bm_live_<secret>` (attaches `org_id` and `scopes` to the request)

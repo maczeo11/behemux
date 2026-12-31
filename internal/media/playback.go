@@ -49,9 +49,10 @@ type PlaybackStore interface {
 // The bucket stays private: the API serves only playlists (a few KB of text,
 // auth required, Cache-Control: no-store) and rewrites every segment
 // reference into a short-lived presigned URL, so video bytes still never pass
-// through Go. This is the seam where HLS AES-128 key delivery plugs in later
-// (a key endpoint + #EXT-X-KEY lines in the served variants).
+// through Go. Protected variants use a separate authenticated key endpoint.
 type PlaybackHandler struct {
+	master     []byte
+	secure     bool
 	store      PlaybackStore
 	segmentTTL time.Duration
 }
@@ -84,6 +85,9 @@ func (h *PlaybackHandler) Master(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
+	if len(h.master) > 0 {
+		h.issue(c, asset)
+	}
 	servePlaylist(c, out)
 }
 
@@ -100,25 +104,14 @@ func (h *PlaybackHandler) Variant(c *gin.Context) {
 		return
 	}
 	rung := c.Param("rung")
-	if !rungNamePattern.MatchString(rung) {
-		httpx.Abort(c, errs.Invalid("INVALID_RUNG", "unknown rendition"))
+	rungKey, raw, ok := h.variantObject(c, asset)
+	if !ok {
 		return
 	}
-	var rungKey string
-	for _, r := range asset.Rungs {
-		if r.Name == rung {
-			rungKey = r.Key
-			break
+	if len(h.master) > 0 {
+		if _, ok := protectedVariant(c, raw); !ok {
+			return
 		}
-	}
-	if rungKey == "" {
-		httpx.Abort(c, errs.NotFound("RENDITION_NOT_FOUND", "rendition not found"))
-		return
-	}
-	raw, err := readPlaylist(c.Request.Context(), h.store, rungKey)
-	if err != nil {
-		_ = c.Error(err)
-		return
 	}
 	// Resolve segments within the winning attempt. Legacy playlists use the rung directory.
 	dir := rung
@@ -220,6 +213,9 @@ func rewriteMasterRefs(raw []byte, asset *PlaybackAsset) ([]byte, error) {
 	}
 	return transcode.RewritePlaylist(raw, func(line string) (string, error) {
 		if strings.HasPrefix(line, "#") {
+			if strings.Contains(strings.ToUpper(line), "URI=") {
+				return "", errors.New("unexpected master URI")
+			}
 			return line, nil
 		}
 		rung, ok := known[line]

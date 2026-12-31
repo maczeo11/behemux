@@ -49,7 +49,11 @@ func withProtocolWhitelist(args []string) []string {
 			return args
 		}
 	}
-	out := make([]string, 0, len(args)+2)
-	out = append(out, "-protocol_whitelist", protocolWhitelistFor(inputOf(args)))
+	input := inputOf(args)
+	out := make([]string, 0, len(args)+4)
+	out = append(out, "-protocol_whitelist", protocolWhitelistFor(input))
+	if strings.HasPrefix(input, "https://") {
+		out = append(out, "-tls_verify", "1")
+	}
 	return append(out, args...)
 }

@@ -8,6 +8,7 @@ import (
 
 func validConfig(env string) Config {
 	return Config{
+		Host: "127.0.0.1", HLSMasterHex: strings.Repeat("ab", 32), S3: S3{Endpoint: "https://store.test", PublicEndpoint: "https://cdn.test"},
 		Env: env, OutboxPollInterval: 2 * time.Second,
 		JWT: JWT{
 			AccessSecret: strings.Repeat("a", 32),

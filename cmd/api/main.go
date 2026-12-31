@@ -55,6 +55,9 @@ func main() {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	r := gin.New()
+	if cfg.IsProduction() {
+		r.Use(requireHTTPS)
+	}
 	r.Use(gin.Recovery())
 	// Security Headers
 	r.Use(func(c *gin.Context) {
@@ -116,6 +119,7 @@ func main() {
 	}
 	notifications := scheduler.NewNotifications()
 	schedH := scheduler.NewHandler(schedRepo, objStore)
+	schedH.HLSMaster = cfg.HLSMaster()
 	schedH.Notifications = notifications
 	var background sync.WaitGroup
 	background.Go(func() {
@@ -156,6 +160,11 @@ func main() {
 		// Auth-gated HLS playback: the bucket stays private, the API serves
 		// only playlists, and every segment URL is short-lived.
 		playbackH := media.NewPlaybackHandler(uploadStore)
+		if key := cfg.HLSMaster(); len(key) > 0 {
+			playbackH.EnableEncryption(key, cfg.IsProduction())
+			api.POST("/videos/:id/playback-sessions", requireAuth, playbackH.Session)
+			api.GET("/videos/:id/variants/:rung/keys/:key", requireAuth, playbackH.Key)
+		}
 		api.GET("/videos/:id", requireAuth, playbackH.Status)
 		api.GET("/videos/:id/master.m3u8", requireAuth, playbackH.Master)
 		api.GET("/videos/:id/variants/:rung/index.m3u8", requireAuth, playbackH.Variant)

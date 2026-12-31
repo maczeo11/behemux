@@ -75,14 +75,31 @@ func (s *segmentStore) Get(context.Context, string) (io.ReadCloser, error) {
 
 func (s *segmentStore) Stat(context.Context, string) (int64, string, error) {
 	s.checks.Add(1)
-	return 1, "video/mp2t", nil
+	return 192, "video/mp2t", nil
+}
+
+func TestVerifyEncryptedOutput(t *testing.T) {
+	task := &Task{Type: TaskEncodeRung, RungName: "360p"}
+	for _, tc := range []struct {
+		tag   string
+		valid bool
+	}{
+		{"", false},
+		{`#EXT-X-KEY:METHOD=AES-128,URI="https://example.org/key"`, false},
+		{`#EXT-X-KEY:METHOD=AES-128,URI="keys/0123456789abcdef0123456789abcdef.bin"`, true},
+	} {
+		s := &segmentStore{playlist: "#EXTM3U\n" + tc.tag + "\nseg_00000.ts\n#EXT-X-ENDLIST\n"}
+		if err := verifyOutput(t.Context(), s, task, true); (err == nil) != tc.valid {
+			t.Errorf("directive %q: %v", tc.tag, err)
+		}
+	}
 }
 
 func TestVerifyOutputSegmentBudget(t *testing.T) {
 	task := &Task{Type: TaskEncodeRung, RungName: "360p"}
 	for _, count := range []int{0, 1, 9, 1999, 2000} {
 		store := &segmentStore{playlist: "#EXTM3U\n" + strings.Repeat("seg_00000.ts\n", count) + "#EXT-X-ENDLIST\n"}
-		err := verifyOutput(t.Context(), store, task)
+		err := verifyOutput(t.Context(), store, task, false)
 		if count == 0 || count == 2000 {
 			if err == nil || store.checks.Load() != 0 {
 				t.Errorf("%d segments should fail before checking storage", count)

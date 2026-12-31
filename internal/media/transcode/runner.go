@@ -14,7 +14,8 @@ import (
 // Runner executes FFmpeg. Split from Worker so the encode of a single rendition
 // is testable on its own against a real sample file.
 type Runner struct {
-	FFmpegPath string
+	FFmpegPath      string
+	RenditionSecret []byte
 	// KillGrace is how long FFmpeg gets after SIGTERM before SIGKILL.
 	KillGrace time.Duration
 }
@@ -54,7 +55,16 @@ func (r *Runner) RunRendition(
 		return fmt.Errorf("create rendition dir: %w", err)
 	}
 
-	cmd := r.command(ctx, RenditionArgs(input, rung, outDir)...)
+	args := RenditionArgs(input, rung, outDir)
+	if len(r.RenditionSecret) > 0 {
+		info, cleanup, err := keyInfo(r.RenditionSecret)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+		args = append(args[:len(args)-1], "-hls_key_info_file", info, args[len(args)-1])
+	}
+	cmd := r.command(ctx, args...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -93,6 +103,15 @@ func (r *Runner) RunRendition(
 	index := filepath.Join(outDir, "index.m3u8")
 	if st, err := os.Stat(index); err != nil || st.Size() == 0 {
 		return fmt.Errorf("rendition %s produced no playlist: %s", rung.Name, tail(stderr.String()))
+	}
+	if len(r.RenditionSecret) > 0 {
+		raw, err := os.ReadFile(index) //nolint:gosec // fixed output in private task directory
+		if err != nil {
+			return err
+		}
+		if _, err = PlaylistKey(raw); err != nil {
+			return err
+		}
 	}
 	return nil
 }

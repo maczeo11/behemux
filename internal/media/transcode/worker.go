@@ -48,6 +48,7 @@ type ObjectStore interface {
 	PresignedGet(ctx context.Context, key string, ttl time.Duration) (string, error)
 }
 type Config struct {
+	HLSMaster     []byte
 	WorkerID      string
 	Concurrency   int           // simultaneous FFmpeg processes
 	LeaseTTL      time.Duration // how long a claim is valid
@@ -292,7 +293,9 @@ func (w *Worker) runJob(ctx context.Context, job *Job, state *jobState) error {
 			}
 
 			outDir := filepath.Join(dir, rung.Name)
-			err := w.runner.RunRendition(ctx, srcURL, rung, outDir, totalMicros,
+			runner := *w.runner
+			runner.RenditionSecret = RenditionSecret(w.cfg.HLSMaster, RenditionPrefix(job.AssetID.String(), job.PipelineVersion, rung.Name))
+			err := runner.RunRendition(ctx, srcURL, rung, outDir, totalMicros,
 				func(p Progress) { state.update(i, p, false) })
 			if err != nil {
 				mu.Lock()

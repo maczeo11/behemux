@@ -42,6 +42,7 @@ type Worker struct {
 }
 
 type Task struct {
+	RenditionSecret []byte     `json:"rendition_secret,omitempty"`
 	DurationSecs    float64    `json:"duration_secs"`
 	ID              uuid.UUID  `json:"id"`
 	JobID           uuid.UUID  `json:"job_id"`

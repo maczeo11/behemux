@@ -54,6 +54,7 @@ func main() {
 	jobRepo := media.NewJobRepo(pg)
 	worker := transcode.NewWorker(
 		transcode.Config{
+			HLSMaster:   cfg.HLSMaster(),
 			Concurrency: cfg.Transcode.Concurrency,
 			WorkDir:     cfg.Transcode.TmpDir,
 		},

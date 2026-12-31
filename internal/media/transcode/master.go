@@ -78,6 +78,9 @@ func RewriteVariantPlaylist(playlist []byte, assetID string, pipelineVersion int
 	prefix := RenditionPrefix(assetID, pipelineVersion, rung)
 	return RewritePlaylist(playlist, func(line string) (string, error) {
 		if strings.HasPrefix(line, "#") {
+			if ValidKeyLine(line) {
+				return line, nil
+			}
 			if strings.Contains(strings.ToUpper(line), "URI=") {
 				return "", fmt.Errorf("unsupported playlist URI directive")
 			}

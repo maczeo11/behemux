@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,6 +59,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "invalid BEHEMUX_API_URL %q\n", apiURL)
 		os.Exit(1)
 	}
+	if os.Getenv("APP_ENV") == "production" && !strings.HasPrefix(apiURL, "https://") {
+		fmt.Fprintln(os.Stderr, "production BEHEMUX_API_URL must use HTTPS")
+		os.Exit(1)
+	}
 	workerToken := os.Getenv("BEHEMUX_WORKER_TOKEN")
 	workerID := os.Getenv("BEHEMUX_WORKER_ID")
 	apiKey := os.Getenv("BEHEMUX_API_KEY")
@@ -73,7 +78,7 @@ func main() {
 	cl := &agentClient{
 		baseURL: apiURL,
 		token:   workerToken,
-		http:    &http.Client{Timeout: 60 * time.Second},
+		http:    &http.Client{Timeout: 60 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		log:     log,
 		runner:  transcode.NewRunner(ffmpegPath),
 		prober:  transcode.NewProber(ffprobePath),
@@ -282,6 +287,9 @@ func (a *agentClient) renewTaskLease(ctx context.Context, task *scheduler.Task) 
 }
 
 func (a *agentClient) processTask(ctx context.Context, task *scheduler.Task, inputURL string) (json.RawMessage, error) {
+	if os.Getenv("APP_ENV") == "production" && !strings.HasPrefix(inputURL, "https://") {
+		return nil, errors.New("production input must use HTTPS")
+	}
 	if task.Type == scheduler.TaskProbe {
 		probe, err := a.prober.Run(ctx, inputURL)
 		if err != nil {
@@ -308,7 +316,12 @@ func (a *agentClient) processTask(ctx context.Context, task *scheduler.Task, inp
 		if !ok {
 			return nil, fmt.Errorf("unknown rung %q", task.RungName)
 		}
-		err = a.runner.RunRendition(ctx, inputURL, rung, dir, int64(task.DurationSecs*1e6), func(p transcode.Progress) {
+		if os.Getenv("APP_ENV") == "production" && len(task.RenditionSecret) != 32 {
+			return nil, errors.New("production encode requires a rendition secret")
+		}
+		runner := *a.runner
+		runner.RenditionSecret = task.RenditionSecret
+		err = runner.RunRendition(ctx, inputURL, rung, dir, int64(task.DurationSecs*1e6), func(p transcode.Progress) {
 			a.progress.Store(&p)
 		})
 	default:
@@ -341,6 +354,9 @@ func (a *agentClient) uploadDirPresigned(ctx context.Context, task *scheduler.Ta
 	}
 	for _, name := range files {
 		putURL := presign.URLs[name]
+		if os.Getenv("APP_ENV") == "production" && !strings.HasPrefix(putURL, "https://") {
+			return errors.New("production upload must use HTTPS")
+		}
 		if putURL == "" {
 			return fmt.Errorf("missing presigned PUT URL for %s", name)
 		}

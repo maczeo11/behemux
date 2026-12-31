@@ -13,8 +13,10 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -157,6 +159,9 @@ type pipelineFixture struct {
 }
 
 func startPipeline(t testing.TB, slots int, dispatchInterval time.Duration) *pipelineFixture {
+	return startConfiguredPipeline(t, slots, dispatchInterval, nil)
+}
+func startConfiguredPipeline(t testing.TB, slots int, dispatchInterval time.Duration, master []byte) *pipelineFixture {
 	t.Helper()
 	pool := pipelineDB(t)
 	store := pipelineStorage(t)
@@ -181,6 +186,7 @@ func startPipeline(t testing.TB, slots int, dispatchInterval time.Duration) *pip
 	notify := scheduler.NewNotifications()
 	gw := scheduler.NewHandler(repo, store)
 	gw.Notifications = notify
+	gw.HLSMaster = master
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	router := gin.New()
 	router.Use(httpx.Middleware(log))
@@ -189,6 +195,10 @@ func startPipeline(t testing.TB, slots int, dispatchInterval time.Duration) *pip
 	api.POST("/uploads", h.Presign)
 	api.POST("/uploads/:id/complete", h.Complete)
 	api.GET("/videos/:id", playback.Status)
+	if len(master) > 0 {
+		playback.EnableEncryption(master, false)
+		api.GET("/videos/:id/variants/:rung/keys/:key", playback.Key)
+	}
 	api.GET("/videos/:id/master.m3u8", playback.Master)
 	api.GET("/videos/:id/variants/:rung/index.m3u8", playback.Variant)
 	api.POST("/workers/register", gw.Register)
@@ -237,7 +247,13 @@ func startPipeline(t testing.TB, slots int, dispatchInterval time.Duration) *pip
 }
 
 func TestAgentPipelineRecovery(t *testing.T) {
-	f := startPipeline(t, 1, 50*time.Millisecond)
+	runRecovery(t, nil)
+}
+func TestEncryptedAgentRecovery(t *testing.T) {
+	runRecovery(t, bytes.Repeat([]byte{17}, 32))
+}
+func runRecovery(t *testing.T, root []byte) {
+	f := startConfiguredPipeline(t, 1, 50*time.Millisecond, root)
 	ctx, pool, repo, notify, store, server, sql, wg, log := f.ctx, f.pool, f.repo, f.notify, f.store, f.server, f.sql, f.wg, f.log
 	a, routeA := f.newAgent("first")
 	b, routeB := f.newAgent("replacement")
@@ -313,6 +329,9 @@ func TestAgentPipelineRecovery(t *testing.T) {
 			t.Fatalf("stale %s=%v, want 409", endpoint, err)
 		}
 	}
+	if len(root) > 0 && (len(replacement.Task.RenditionSecret) != 32 || bytes.Equal(lost.Task.RenditionSecret, replacement.Task.RenditionSecret)) {
+		t.Fatal("expected distinct per-attempt secrets")
+	}
 	b.executeTask(ctx, replacement.Task, replacement.Input)
 	must(t, a.putFile(ctx, stale.URLs["index.m3u8"], "../../testdata/sample_360p.mp4"))
 	for range 2 {
@@ -339,11 +358,14 @@ func TestAgentPipelineRecovery(t *testing.T) {
 	}
 	assertMetrics(t, f, map[string]float64{"busy_slots": 0, "worker_utilization_ratio": 0, "queued_tasks": 0, "videos_ready_5m": 1, "first_claims_5m": 4, "tasks_succeeded_5m": 4, "recoveries_5m": 1, "retries_5m": 1, "leases_expired_5m": 1, "videos_per_second": 1.0 / 300})
 	base := server.URL + "/api/v1/videos/" + uploadInfo.ID
+	jar, err := cookiejar.New(nil)
+	must(t, err)
+	client := &http.Client{Jar: jar}
 	get := func(url string) []byte {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		must(t, err)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		must(t, err)
 		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
@@ -363,7 +385,18 @@ func TestAgentPipelineRecovery(t *testing.T) {
 	}
 	master := string(get(base + "/master.m3u8"))
 	// The test router supplies fixture identity on manifest requests.
-	decode := exec.CommandContext(ctx, "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", base+"/master.m3u8", "-map", "0:v:0", "-frames:v", "5", "-f", "null", "-")
+	args := []string{"-nostdin", "-v", "error", "-xerror"}
+	if len(root) > 0 {
+		u, err := url.Parse(base + "/master.m3u8")
+		must(t, err)
+		cookies := jar.Cookies(u)
+		if len(cookies) != 1 {
+			t.Fatal("missing playback cookie")
+		}
+		args = append(args, "-cookies", cookies[0].String()+"; path=/api/v1/videos/; domain="+u.Hostname()+";")
+	}
+	args = append(args, "-i", base+"/master.m3u8", "-map", "0:v:0", "-frames:v", "5", "-f", "null", "-")
+	decode := exec.CommandContext(ctx, "ffmpeg", args...)
 	if out, err := decode.CombinedOutput(); err != nil {
 		t.Fatalf("decode served HLS: %v %s", err, out)
 	}
@@ -376,13 +409,21 @@ func TestAgentPipelineRecovery(t *testing.T) {
 		if name == lost.Task.RungName && !strings.Contains(variant, "/attempt-2/") {
 			t.Errorf("stale output selected: %s", variant)
 		}
+		if len(root) > 0 {
+			id, err := transcode.PlaylistKey([]byte(variant))
+			must(t, err)
+			key := get(base + "/variants/" + name + "/keys/" + id)
+			if len(key) != 16 {
+				t.Fatal("invalid key length")
+			}
+		}
 		segments := 0
 		for _, line := range strings.Split(variant, "\n") {
 			if !strings.HasPrefix(line, "http") {
 				continue
 			}
 			data := get(line)
-			if len(data) < 188 || data[0] != 0x47 {
+			if len(data) < 188 || (len(root) == 0 && data[0] != 0x47) || (len(root) > 0 && len(data)%16 != 0) {
 				t.Fatalf("bad transport stream for %s", name)
 			}
 			segments++

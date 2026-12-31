@@ -20,7 +20,7 @@ import (
 var version = "dev"
 
 func main() {
-	cfg := config.MustLoad()
+	cfg := config.MustLoadInfrastructure()
 	log := logger.New(cfg.Env, "dispatcher", version)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

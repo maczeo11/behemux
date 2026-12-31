@@ -7,11 +7,13 @@ import (
 	"path"
 	"strings"
 	"sync"
+
+	"github.com/maczeo11/behemux/internal/media/transcode"
 )
 
 // Verify the private objects before committing success. The transaction checks
 // the attempt again after these network calls.
-func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
+func verifyOutput(ctx context.Context, s Presigner, t *Task, encrypted bool) error {
 	if t.Type == TaskProbe {
 		return nil
 	}
@@ -23,6 +25,9 @@ func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
 		}
 		if size < 1 {
 			return errors.New("empty object")
+		}
+		if encrypted && t.Type == TaskEncodeRung && size%16 != 0 {
+			return errors.New("misaligned AES-128 segment")
 		}
 		return nil
 	}
@@ -41,9 +46,17 @@ func verifyOutput(ctx context.Context, s Presigner, t *Task) error {
 	if len(data) > 1<<20 || !strings.HasPrefix(raw, "#EXTM3U") || !strings.HasSuffix(raw, "#EXT-X-ENDLIST") {
 		return errors.New("incomplete playlist")
 	}
+	if encrypted {
+		if _, err := transcode.PlaylistKey(data); err != nil {
+			return err
+		}
+	}
 	var segments []string
 	for line := range strings.SplitSeq(raw, "\n") {
 		line = strings.TrimSpace(line)
+		if encrypted && transcode.ValidKeyLine(line) {
+			continue
+		}
 		if strings.Contains(strings.ToUpper(line), "URI=") {
 			return errors.New("external reference")
 		}

@@ -57,6 +57,9 @@ func TestRunnerCommand_AllowsPresignedHTTPSInput(t *testing.T) {
 	args := RenditionArgs(url, fullLadder[1], "/tmp/out")
 
 	cmd := NewRunner("ffmpeg").command(context.Background(), args...)
+	if !strings.Contains(strings.Join(cmd.Args, " "), "-tls_verify 1") {
+		t.Fatal("missing HTTPS certificate verification")
+	}
 	set := whitelistOf(t, cmd.Args)
 	for _, p := range []string{"https", "tls", "tcp", "file", "crypto"} {
 		if !set[p] {

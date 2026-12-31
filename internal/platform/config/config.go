@@ -2,9 +2,11 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"time"
 
 	"github.com/caarlos0/env/v11"
@@ -12,6 +14,7 @@ import (
 )
 
 type Config struct {
+	HLSMasterHex       string        `env:"HLS_MASTER_KEY"`
 	OutboxPollInterval time.Duration `env:"OUTBOX_POLL_INTERVAL" envDefault:"2s"`
 	MetricsToken       string        `env:"METRICS_TOKEN"`
 	Env                string        `env:"APP_ENV" envDefault:"development"`
@@ -86,9 +89,34 @@ type Transcode struct {
 
 func (c Config) IsProduction() bool { return c.Env == "production" }
 
+// HLSMaster is called after Validate. Empty enables legacy development mode.
+func (c Config) HLSMaster() []byte {
+	key, _ := hex.DecodeString(c.HLSMasterHex)
+	return key
+}
+
 // Validate checks that required config values make sense.
-func (c Config) Validate() error {
+func (c Config) Validate() error { return c.validate(true) }
+
+func (c Config) validate(media bool) error {
 	var errs []error
+	if (media && c.IsProduction()) || c.HLSMasterHex != "" {
+		key, err := hex.DecodeString(c.HLSMasterHex)
+		if err != nil || len(key) != 32 || c.HLSMasterHex == c.JWT.AccessSecret || c.HLSMasterHex == c.MetricsToken {
+			errs = append(errs, errors.New("HLS_MASTER_KEY must be a dedicated 32-byte hex secret"))
+		}
+	}
+	if media && c.IsProduction() {
+		if c.Host != "127.0.0.1" && c.Host != "::1" {
+			errs = append(errs, errors.New("HTTP_HOST must be loopback behind the local TLS proxy"))
+		}
+		for name, endpoint := range map[string]string{"S3_ENDPOINT": c.S3.Endpoint, "S3_PUBLIC_ENDPOINT": c.S3.PublicEndpoint} {
+			u, err := url.Parse(endpoint)
+			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+				errs = append(errs, fmt.Errorf("%s must use HTTPS", name))
+			}
+		}
+	}
 	if c.OutboxPollInterval < 50*time.Millisecond {
 		errs = append(errs, errors.New("OUTBOX_POLL_INTERVAL must be at least 50ms"))
 	}
@@ -115,7 +143,12 @@ func (c Config) Validate() error {
 }
 
 // MustLoad parses env and exits if invalid.
-func MustLoad() Config {
+func MustLoad() Config { return load(true) }
+
+// MustLoadInfrastructure avoids requiring media secrets on the dispatcher and migration CLI.
+func MustLoadInfrastructure() Config { return load(false) }
+
+func load(media bool) Config {
 	// .env is optional — production sets env vars directly
 	_ = godotenv.Load()
 
@@ -123,7 +156,7 @@ func MustLoad() Config {
 	if err := env.Parse(&c); err != nil {
 		log.Fatalf("config: %v", err)
 	}
-	if err := c.Validate(); err != nil {
+	if err := c.validate(media); err != nil {
 		log.Fatalf("config invalid:\n%s", fmt.Sprintf("%v", err))
 	}
 	return c

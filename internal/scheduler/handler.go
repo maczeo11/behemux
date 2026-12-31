@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/maczeo11/behemux/internal/media/transcode"
 	"github.com/maczeo11/behemux/internal/platform/errs"
 	"github.com/maczeo11/behemux/internal/platform/httpx"
 )
@@ -46,6 +47,7 @@ type Presigner interface {
 }
 
 type Handler struct {
+	HLSMaster     []byte
 	Notifications *Notifications
 	store         Store
 	presigner     Presigner
@@ -207,6 +209,10 @@ func (h *Handler) Claim(c *gin.Context) {
 		httpx.OK(c, gin.H{"task": nil})
 		return
 	}
+	if task.Type == TaskEncodeRung {
+		task.RenditionSecret = transcode.RenditionSecret(h.HLSMaster, outputPrefix(task))
+		c.Header("Cache-Control", "no-store")
+	}
 	var inputURL string
 	if h.presigner != nil && task.StorageKey != "" {
 		inputURL, err = h.presigner.PresignedGetPublic(c.Request.Context(), task.StorageKey, 2*time.Hour)
@@ -319,7 +325,7 @@ func (h *Handler) CompleteTask(c *gin.Context) {
 		_ = c.Error(err)
 		return
 	}
-	if err = verifyOutput(c.Request.Context(), h.presigner, t); err != nil {
+	if err = verifyOutput(c.Request.Context(), h.presigner, t, len(h.HLSMaster) > 0); err != nil {
 		httpx.Abort(c, errs.Conflict("OUTPUT_INCOMPLETE", "task output missing or invalid"))
 		return
 	}
