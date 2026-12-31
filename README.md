@@ -63,6 +63,7 @@ Follow the [sample upload walkthrough](docs/AGENT_PIPELINE.md#run-the-example) w
 | Guide | What you'll learn |
 | --- | --- |
 | [Protected playback](docs/ENCRYPTED_HLS.md) | Follow one MP4 through FFmpeg, configure HTTPS and enable AES-128 sessions |
+| [CMAF migration proposal](docs/CMAF_MIGRATION.md) | Review the compatibility tests, rollout and rollback plan for fragmented MP4 |
 | [System design](docs/ARCHITECTURE.md) | How the services divide work and where to scale |
 | [Database](docs/DATABASE.md) | How entities relate and why each migration exists |
 | [Agent pipeline](docs/AGENT_PIPELINE.md) | How to trace an upload and test worker recovery |
@@ -178,6 +179,10 @@ Linux reports available memory from /proc/meminfo capped by cgroup v2 headroom. 
 | `make sample` | Run a local ABR HLS transcode on `testdata/sample_360p.mp4` |
 
 API endpoints are documented in [docs/API.md](docs/API.md).
+
+## CI policy
+
+CI reports unchecked return values as advisory findings. Local `make lint` still includes them. Security scans, the remaining linters, builds, unit tests, race detection and integration tests remain required for a green run. The integration job allows 25 minutes for service setup and tests. Search its logs for `TestAgentPipelineRecovery`, `TestEncryptedAgentRecovery` and `TestEncryptedPlayback`.
 
 ## Go vulnerability checks
 
